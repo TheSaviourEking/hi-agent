@@ -1,0 +1,47 @@
+[package]
+name = "hi-agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Ethereum
+alloy = { version = "1", features = ["full"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+
+# Database
+rusqlite = { version = "0.35", features = ["bundled"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Config
+dotenvy = "0.15"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Sync
+parking_lot = "0.12"
+
+# Utils
+chrono = { version = "0.4", features = ["serde"] }
+eyre = "0.6"
+
+[[bin]]
+name = "hi-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "analyze"
+path = "src/analyze.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
