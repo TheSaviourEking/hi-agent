@@ -4,6 +4,7 @@ mod db;
 mod listener;
 mod price;
 mod simulator;
+mod telegram;
 mod types;
 
 use alloy::providers::{Provider, ProviderBuilder, WsConnect};
@@ -57,6 +58,9 @@ async fn main() -> Result<()> {
     // Open database
     let db_path = PathBuf::from("hi-agent.db");
     let db = Arc::new(Database::open(&db_path)?);
+
+    // Initialize Telegram alerts
+    let tg = Arc::new(telegram::Telegram::from_env());
 
     // Create HTTP provider for eth_call simulations
     // (WebSocket is created inside the listener reconnection loop)
@@ -133,11 +137,22 @@ async fn main() -> Result<()> {
 
     // Spawn stats reporter (every 5 minutes)
     let stats_db = db.clone();
+    let stats_tg = tg.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
             match stats_db.get_stats() {
-                Ok(stats) => info!("Stats: {stats}"),
+                Ok(stats) => {
+                    info!("Stats: {stats}");
+                    stats_tg
+                        .alert_stats(
+                            stats.total_tokens,
+                            stats.would_have_bought,
+                            stats.honeypots_detected,
+                            stats.avg_hypothetical_pnl,
+                        )
+                        .await;
+                }
                 Err(e) => error!("Failed to get stats: {e}"),
             }
         }
@@ -152,6 +167,7 @@ async fn main() -> Result<()> {
         &config,
         weth,
         price_tx,
+        tg,
     )
     .await;
 
@@ -170,6 +186,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
         alloy::primitives::Address,
         alloy::primitives::Address,
     )>,
+    tg: Arc<telegram::Telegram>,
 ) {
     let dex_addresses = config.dex_addresses();
 
@@ -332,6 +349,16 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 simulation.estimated_buy_tax,
                 simulation.estimated_sell_tax
             );
+
+            tg.alert_would_buy(
+                &token_str,
+                pool.dex.as_str(),
+                bytecode_analysis.safety_score,
+                liquidity_eth,
+                simulation.estimated_buy_tax,
+                simulation.estimated_sell_tax,
+            )
+            .await;
 
             // Get discovery price
             let price_result = if is_v3 {
