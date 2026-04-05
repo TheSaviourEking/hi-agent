@@ -426,6 +426,6 @@ fn parse_backfill_arg() -> Option<u64> {
     let hours = args
         .get(pos + 1)
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(24);
+        .unwrap_or(2);
     Some(hours)
 }

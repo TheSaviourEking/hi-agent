@@ -136,7 +136,8 @@ pub async fn backfill_pools<P: Provider + Clone>(
     ];
 
     // Process in chunks of 2000 blocks (Alchemy free tier limit ~10k, but be safe)
-    const CHUNK_SIZE: u64 = 500;
+    // Alchemy free tier: max 10 blocks per eth_getLogs request
+    const CHUNK_SIZE: u64 = 10;
     let mut total_found = 0u64;
     let mut current = from_block;
 
