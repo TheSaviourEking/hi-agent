@@ -28,6 +28,8 @@ impl Network {
 pub struct DexAddresses {
     pub uniswap_v2_factory: Address,
     pub uniswap_v2_router: Address,
+    pub uniswap_v3_factory: Address,
+    pub uniswap_v3_quoter: Address,
     pub aerodrome_factory: Address,
     pub aerodrome_router: Address,
 }
@@ -42,7 +44,12 @@ impl DexAddresses {
             uniswap_v2_router: "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24"
                 .parse()
                 .unwrap(),
-            // Aerodrome pool factory (V2-style volatile/stable pools)
+            uniswap_v3_factory: "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
+                .parse()
+                .unwrap(),
+            uniswap_v3_quoter: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
+                .parse()
+                .unwrap(),
             aerodrome_factory: "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
                 .parse()
                 .unwrap(),
@@ -52,7 +59,7 @@ impl DexAddresses {
         }
     }
 
-    /// Base Sepolia addresses (our own deployment)
+    /// Base Sepolia addresses (our own deployment — V3 not deployed)
     pub fn base_sepolia() -> Self {
         Self {
             uniswap_v2_factory: "0x3f28b72322134c2b722b5bda2690e66de027c8c3"
@@ -61,7 +68,8 @@ impl DexAddresses {
             uniswap_v2_router: "0xd3cea7d9c29ce936b5e0109f4b46ab94e114506f"
                 .parse()
                 .unwrap(),
-            // Aerodrome not on Sepolia — use zero address as sentinel
+            uniswap_v3_factory: Address::ZERO,
+            uniswap_v3_quoter: Address::ZERO,
             aerodrome_factory: Address::ZERO,
             aerodrome_router: Address::ZERO,
         }
@@ -70,6 +78,9 @@ impl DexAddresses {
     /// Returns list of factory addresses to watch (non-zero only)
     pub fn factory_addresses(&self) -> Vec<Address> {
         let mut addrs = vec![self.uniswap_v2_factory];
+        if self.uniswap_v3_factory != Address::ZERO {
+            addrs.push(self.uniswap_v3_factory);
+        }
         if self.aerodrome_factory != Address::ZERO {
             addrs.push(self.aerodrome_factory);
         }

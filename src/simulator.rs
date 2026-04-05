@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, Uint, U256};
 use alloy::providers::Provider;
 use alloy::sol;
 use alloy::sol_types::SolCall;
@@ -26,6 +26,25 @@ sol! {
     #[sol(rpc)]
     interface IUniswapV2Router {
         function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory amounts);
+    }
+}
+
+// Uniswap V3 Pool for liquidity/price queries
+sol! {
+    #[sol(rpc)]
+    interface IUniswapV3Pool {
+        function slot0() external view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked);
+        function liquidity() external view returns (uint128);
+        function token0() external view returns (address);
+        function token1() external view returns (address);
+    }
+}
+
+// Uniswap V3 QuoterV2 for swap simulation
+sol! {
+    #[sol(rpc)]
+    interface IQuoterV2 {
+        function quoteExactInputSingle(address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint160 sqrtPriceLimitX96) external returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
     }
 }
 
@@ -313,6 +332,219 @@ pub async fn get_token_price_eth<P: Provider>(
     // Raw ratio — works for P&L comparison since both snapshots
     // use the same pool with the same decimal mismatch
     let price = u256_to_f64(weth_reserve) / u256_to_f64(token_reserve);
+    Ok(price)
+}
+
+// ========== Uniswap V3 functions ==========
+
+/// Get V3 pool liquidity in ETH terms.
+/// Uses WETH balance of the pool contract as a proxy for liquidity depth.
+pub async fn get_v3_pool_liquidity_eth<P: Provider>(
+    provider: &P,
+    pool: Address,
+    weth: Address,
+) -> Result<f64> {
+    // Check pool has active liquidity
+    let liq_call = IUniswapV3Pool::liquidityCall {};
+    let tx = TransactionRequest::default()
+        .to(pool)
+        .input(liq_call.abi_encode().into());
+    let result = provider.call(tx).await.wrap_err("V3 liquidity() call failed")?;
+    let liquidity = IUniswapV3Pool::liquidityCall::abi_decode_returns(&result)
+        .wrap_err("Failed to decode V3 liquidity")?;
+
+    if liquidity == 0 {
+        return Ok(0.0);
+    }
+
+    // Get WETH balance of the pool to estimate ETH depth
+    let bal_call = IERC20::balanceOfCall { account: pool };
+    let tx = TransactionRequest::default()
+        .to(weth)
+        .input(bal_call.abi_encode().into());
+    let result = provider.call(tx).await.wrap_err("WETH balanceOf call failed")?;
+    let weth_balance = IERC20::balanceOfCall::abi_decode_returns(&result)
+        .wrap_err("Failed to decode WETH balance")?;
+
+    let eth = u256_to_f64(weth_balance) / 1e18;
+    Ok(eth)
+}
+
+/// Simulate buy and sell on a V3 pool via QuoterV2.
+pub async fn simulate_v3_trade<P: Provider>(
+    provider: &P,
+    token: Address,
+    pool: Address,
+    quoter: Address,
+    weth: Address,
+    fee: u32,
+) -> Result<SimulationResult> {
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        simulate_v3_trade_inner(provider, token, pool, quoter, weth, fee),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("V3 simulation timed out after {:?}", RPC_TIMEOUT))?
+}
+
+async fn simulate_v3_trade_inner<P: Provider>(
+    provider: &P,
+    token: Address,
+    _pool: Address,
+    quoter: Address,
+    weth: Address,
+    fee: u32,
+) -> Result<SimulationResult> {
+    let fee_u24: Uint<24, 1> = Uint::from(fee);
+    let buy_amount = U256::from(1_000_000_000_000_000u64); // 0.001 ETH
+
+    // Step 1: Simulate buy (WETH -> token)
+    let buy_call = IQuoterV2::quoteExactInputSingleCall {
+        tokenIn: weth,
+        tokenOut: token,
+        fee: fee_u24,
+        amountIn: buy_amount,
+        sqrtPriceLimitX96: Uint::from(0u64),
+    };
+
+    let tx = TransactionRequest::default()
+        .to(quoter)
+        .input(buy_call.abi_encode().into());
+
+    let buy_result = provider.call(tx).await;
+
+    let tokens_out = match buy_result {
+        Ok(data) => {
+            let decoded = IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(&data)
+                .wrap_err("Failed to decode V3 buy quote")?;
+            decoded.amountOut
+        }
+        Err(e) => {
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: 100.0,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some(format!("V3 buy simulation failed: {e}")),
+            });
+        }
+    };
+
+    if tokens_out == U256::ZERO {
+        return Ok(SimulationResult {
+            sell_simulation_passed: false,
+            estimated_buy_tax: 100.0,
+            estimated_sell_tax: 100.0,
+            revert_reason: Some("V3 buy returned zero tokens".into()),
+        });
+    }
+
+    debug!("V3 buy: {buy_amount} WETH -> {tokens_out} tokens");
+
+    // Step 2: Simulate sell (token -> WETH)
+    let sell_call = IQuoterV2::quoteExactInputSingleCall {
+        tokenIn: token,
+        tokenOut: weth,
+        fee: fee_u24,
+        amountIn: tokens_out,
+        sqrtPriceLimitX96: Uint::from(0u64),
+    };
+
+    let tx = TransactionRequest::default()
+        .to(quoter)
+        .input(sell_call.abi_encode().into());
+
+    let sell_result = provider.call(tx).await;
+
+    let (sell_passed, eth_back) = match sell_result {
+        Ok(data) => {
+            let decoded = IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(&data)
+                .wrap_err("Failed to decode V3 sell quote")?;
+            (decoded.amountOut > U256::ZERO, decoded.amountOut)
+        }
+        Err(e) => {
+            warn!("V3 sell simulation failed for {token}: {e}");
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: 0.0,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some(format!("V3 sell failed: {e}")),
+            });
+        }
+    };
+
+    // Step 3: Estimate taxes from round-trip loss
+    // V3 has no hidden tax mechanism — round-trip loss is pool fee + price impact
+    // Any excess loss beyond expected pool fees indicates a token-level tax
+    let buy_f64 = u256_to_f64(buy_amount);
+    let back_f64 = u256_to_f64(eth_back);
+
+    // Expected round-trip fee loss: two swaps * fee_tier
+    // e.g., 3000 = 0.3%, so round-trip = ~0.6%
+    let expected_fee_loss_pct = (fee as f64 / 1_000_000.0) * 2.0 * 100.0;
+    let total_loss_pct = ((buy_f64 - back_f64) / buy_f64 * 100.0).max(0.0);
+
+    // Anything beyond pool fees + ~1% price impact is likely a token tax
+    let estimated_tax = (total_loss_pct - expected_fee_loss_pct - 1.0).max(0.0);
+    // Split evenly between buy and sell (can't distinguish without more analysis)
+    let buy_tax = estimated_tax / 2.0;
+    let sell_tax = estimated_tax / 2.0;
+
+    info!(
+        "V3 Token {token}: buy_tax={buy_tax:.1}%, sell_tax={sell_tax:.1}%, sell_passes={sell_passed}, fee_tier={fee}"
+    );
+
+    Ok(SimulationResult {
+        sell_simulation_passed: sell_passed,
+        estimated_buy_tax: buy_tax,
+        estimated_sell_tax: sell_tax,
+        revert_reason: if !sell_passed {
+            Some("V3 sell returned zero — likely honeypot".into())
+        } else {
+            None
+        },
+    })
+}
+
+/// Get V3 token price from sqrtPriceX96
+pub async fn get_v3_token_price_eth<P: Provider>(
+    provider: &P,
+    pool: Address,
+    weth: Address,
+) -> Result<f64> {
+    let slot0_call = IUniswapV3Pool::slot0Call {};
+    let tx = TransactionRequest::default()
+        .to(pool)
+        .input(slot0_call.abi_encode().into());
+    let result = provider.call(tx).await.wrap_err("V3 slot0 call failed")?;
+    let decoded = IUniswapV3Pool::slot0Call::abi_decode_returns(&result)
+        .wrap_err("Failed to decode V3 slot0")?;
+
+    let sqrt_price_x96 = u256_to_f64(U256::from(decoded.sqrtPriceX96));
+    let q96 = 2.0_f64.powi(96);
+
+    // price = (sqrtPriceX96 / 2^96)^2
+    // This gives token1/token0 price
+    let price_ratio = (sqrt_price_x96 / q96).powi(2);
+
+    // Determine if WETH is token0 or token1
+    let token0_call = IUniswapV3Pool::token0Call {};
+    let tx = TransactionRequest::default()
+        .to(pool)
+        .input(token0_call.abi_encode().into());
+    let result = provider.call(tx).await?;
+    let token0 = Address::from(
+        IUniswapV3Pool::token0Call::abi_decode_returns(&result)?.0,
+    );
+
+    // price_ratio = token1 per token0
+    // If WETH is token0: price_ratio = tokens per WETH, so token price = 1/price_ratio
+    // If WETH is token1: price_ratio = WETH per token, which is what we want
+    let price = if token0 == weth {
+        if price_ratio > 0.0 { 1.0 / price_ratio } else { 0.0 }
+    } else {
+        price_ratio
+    };
+
     Ok(price)
 }
 

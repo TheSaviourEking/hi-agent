@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dex {
     UniswapV2,
+    UniswapV3,
     Aerodrome,
 }
 
@@ -13,6 +14,7 @@ impl Dex {
     pub fn as_str(&self) -> &'static str {
         match self {
             Dex::UniswapV2 => "uniswap_v2",
+            Dex::UniswapV3 => "uniswap_v3",
             Dex::Aerodrome => "aerodrome",
         }
     }
@@ -31,6 +33,7 @@ pub struct NewPool {
     pub pool_address: Address,
     pub token0: Address,
     pub token1: Address,
+    pub fee_tier: Option<u32>, // V3 fee in hundredths of bip (e.g. 3000 = 0.3%)
     pub block_number: u64,
     pub discovered_at: DateTime<Utc>,
 }

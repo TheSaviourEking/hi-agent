@@ -1,4 +1,3 @@
-use alloy::primitives::B256;
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol;
@@ -11,7 +10,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::DexAddresses;
 use crate::types::{Dex, NewPool};
 
-// ABI for Uniswap V2 Factory PairCreated event
+// Uniswap V2 Factory
 sol! {
     #[sol(rpc)]
     interface IUniswapV2Factory {
@@ -19,24 +18,20 @@ sol! {
     }
 }
 
-// Aerodrome uses the same event signature for pool creation
+// Uniswap V3 Factory
+sol! {
+    #[sol(rpc)]
+    interface IUniswapV3Factory {
+        event PoolCreated(address indexed token0, address indexed token1, uint24 indexed fee, int24 tickSpacing, address pool);
+    }
+}
+
+// Aerodrome Factory
 sol! {
     #[sol(rpc)]
     interface IAerodromeFactory {
         event PoolCreated(address indexed token0, address indexed token1, bool stable, address pool, uint256 poolIndex);
     }
-}
-
-/// PairCreated event topic0 (keccak256 of event signature)
-/// keccak256("PairCreated(address,address,address,uint256)")
-fn pair_created_topic() -> B256 {
-    IUniswapV2Factory::PairCreated::SIGNATURE_HASH
-}
-
-/// PoolCreated event topic0 for Aerodrome
-/// keccak256("PoolCreated(address,address,bool,address,uint256)")
-fn pool_created_topic() -> B256 {
-    IAerodromeFactory::PoolCreated::SIGNATURE_HASH
 }
 
 /// Listen for new pool creation events on all configured DEXes
@@ -48,16 +43,21 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
     let factories = dex_addresses.factory_addresses();
 
     info!(
-        "Subscribing to PairCreated events on {} factories",
+        "Subscribing to pool creation events on {} factories",
         factories.len()
     );
 
-    // Build filter for all factory addresses
+    // Collect all event signatures we care about
+    let event_sigs = vec![
+        IUniswapV2Factory::PairCreated::SIGNATURE_HASH,
+        IUniswapV3Factory::PoolCreated::SIGNATURE_HASH,
+        IAerodromeFactory::PoolCreated::SIGNATURE_HASH,
+    ];
+
     let filter = Filter::new()
         .address(factories.clone())
-        .event_signature(vec![pair_created_topic(), pool_created_topic()]);
+        .event_signature(event_sigs);
 
-    // Subscribe to logs
     let sub = provider
         .subscribe_logs(&filter)
         .await
@@ -73,6 +73,8 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
         // Determine which DEX this came from
         let dex = if factory_addr == dex_addresses.uniswap_v2_factory {
             Dex::UniswapV2
+        } else if factory_addr == dex_addresses.uniswap_v3_factory {
+            Dex::UniswapV3
         } else if factory_addr == dex_addresses.aerodrome_factory {
             Dex::Aerodrome
         } else {
@@ -82,14 +84,20 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
 
         // Decode based on DEX type
         let pool = match dex {
-            Dex::UniswapV2 => decode_uniswap_v2_pair_created(&log, dex),
-            Dex::Aerodrome => decode_aerodrome_pool_created(&log, dex),
+            Dex::UniswapV2 => decode_v2_pair_created(&log),
+            Dex::UniswapV3 => decode_v3_pool_created(&log),
+            Dex::Aerodrome => decode_aerodrome_pool_created(&log),
         };
 
         match pool {
             Ok(new_pool) => {
+                let fee_str = new_pool
+                    .fee_tier
+                    .map(|f| format!(", fee={f}"))
+                    .unwrap_or_default();
+
                 info!(
-                    "New {dex} pool: {} (token0={}, token1={}) at block {}",
+                    "New {dex} pool: {} (token0={}, token1={}{fee_str}) at block {}",
                     new_pool.pool_address,
                     new_pool.token0,
                     new_pool.token1,
@@ -110,41 +118,55 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
     Ok(())
 }
 
-fn decode_uniswap_v2_pair_created(
-    log: &alloy::rpc::types::Log,
-    dex: Dex,
-) -> Result<NewPool> {
+fn decode_v2_pair_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
     let event = log
         .log_decode::<IUniswapV2Factory::PairCreated>()
-        .wrap_err("Failed to decode PairCreated event")?;
+        .wrap_err("Failed to decode V2 PairCreated")?;
 
     let inner = event.inner.data;
 
     Ok(NewPool {
-        dex,
+        dex: Dex::UniswapV2,
         pool_address: inner.pair,
         token0: inner.token0,
         token1: inner.token1,
+        fee_tier: None,
         block_number: log.block_number.unwrap_or(0),
         discovered_at: Utc::now(),
     })
 }
 
-fn decode_aerodrome_pool_created(
-    log: &alloy::rpc::types::Log,
-    dex: Dex,
-) -> Result<NewPool> {
+fn decode_v3_pool_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
     let event = log
-        .log_decode::<IAerodromeFactory::PoolCreated>()
-        .wrap_err("Failed to decode PoolCreated event")?;
+        .log_decode::<IUniswapV3Factory::PoolCreated>()
+        .wrap_err("Failed to decode V3 PoolCreated")?;
 
     let inner = event.inner.data;
 
     Ok(NewPool {
-        dex,
+        dex: Dex::UniswapV3,
         pool_address: inner.pool,
         token0: inner.token0,
         token1: inner.token1,
+        fee_tier: Some(inner.fee.to::<u32>()),
+        block_number: log.block_number.unwrap_or(0),
+        discovered_at: Utc::now(),
+    })
+}
+
+fn decode_aerodrome_pool_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
+    let event = log
+        .log_decode::<IAerodromeFactory::PoolCreated>()
+        .wrap_err("Failed to decode Aerodrome PoolCreated")?;
+
+    let inner = event.inner.data;
+
+    Ok(NewPool {
+        dex: Dex::Aerodrome,
+        pool_address: inner.pool,
+        token0: inner.token0,
+        token1: inner.token1,
+        fee_tier: None,
         block_number: log.block_number.unwrap_or(0),
         discovered_at: Utc::now(),
     })

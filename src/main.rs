@@ -217,12 +217,12 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
         }
 
         // Step 2: Get pool liquidity (retry after delay if zero)
-        let liquidity_eth = get_liquidity_with_retry(
-            provider,
-            pool.pool_address,
-            weth,
-        )
-        .await;
+        let is_v3 = pool.dex == Dex::UniswapV3;
+        let liquidity_eth = if is_v3 {
+            get_v3_liquidity_with_retry(provider, pool.pool_address, weth).await
+        } else {
+            get_liquidity_with_retry(provider, pool.pool_address, weth).await
+        };
 
         info!("Pool liquidity: {liquidity_eth:.4} ETH");
         let _ = db.update_liquidity(&token_str, liquidity_eth);
@@ -236,25 +236,36 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             continue;
         }
 
-        // Step 3: Simulate buy/sell (slower, ~50-200ms)
-        // Only Uniswap V2 simulation is supported — Aerodrome uses a different router ABI
-        let router = match pool.dex {
-            Dex::UniswapV2 => dex_addresses.uniswap_v2_router,
+        // Step 3: Simulate buy/sell
+        let sim_result = match pool.dex {
+            Dex::UniswapV2 => {
+                simulator::simulate_trade(
+                    provider,
+                    token,
+                    pool.pool_address,
+                    dex_addresses.uniswap_v2_router,
+                    weth,
+                )
+                .await
+            }
+            Dex::UniswapV3 => {
+                let fee = pool.fee_tier.unwrap_or(3000);
+                simulator::simulate_v3_trade(
+                    provider,
+                    token,
+                    pool.pool_address,
+                    dex_addresses.uniswap_v3_quoter,
+                    weth,
+                    fee,
+                )
+                .await
+            }
             Dex::Aerodrome => {
                 warn!("Skipping simulation for Aerodrome pool (unsupported router ABI)");
                 let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
                 continue;
             }
         };
-
-        let sim_result = simulator::simulate_trade(
-            provider,
-            token,
-            pool.pool_address,
-            router,
-            weth,
-        )
-        .await;
 
         let simulation = match sim_result {
             Ok(sim) => {
@@ -295,13 +306,12 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             );
 
             // Get discovery price
-            if let Ok(price) = simulator::get_token_price_eth(
-                provider,
-                pool.pool_address,
-                weth,
-            )
-            .await
-            {
+            let price_result = if is_v3 {
+                simulator::get_v3_token_price_eth(provider, pool.pool_address, weth).await
+            } else {
+                simulator::get_token_price_eth(provider, pool.pool_address, weth).await
+            };
+            if let Ok(price) = price_result {
                 let _ = db.update_discovery_price(&token_str, price);
             }
 
@@ -339,6 +349,32 @@ async fn get_liquidity_with_retry<P: alloy::providers::Provider>(
             }
             Err(e) => {
                 warn!("Liquidity check failed (attempt {}): {e}", attempt + 1);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+/// Same as get_liquidity_with_retry but for V3 pools.
+async fn get_v3_liquidity_with_retry<P: alloy::providers::Provider>(
+    provider: &P,
+    pool: alloy::primitives::Address,
+    weth: alloy::primitives::Address,
+) -> f64 {
+    for attempt in 0..3 {
+        match simulator::get_v3_pool_liquidity_eth(provider, pool, weth).await {
+            Ok(liq) if liq > 0.0 => return liq,
+            Ok(_) => {
+                if attempt < 2 {
+                    debug!("V3 liquidity is zero, retrying in {}s...", (attempt + 1) * 2);
+                    tokio::time::sleep(std::time::Duration::from_secs((attempt + 1) * 2)).await;
+                }
+            }
+            Err(e) => {
+                warn!("V3 liquidity check failed (attempt {}): {e}", attempt + 1);
                 if attempt < 2 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
