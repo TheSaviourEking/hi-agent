@@ -1,0 +1,19 @@
+# Rust
+/target
+
+# Secrets
+.env
+
+# Database
+hi-agent.db
+*.db-shm
+*.db-wal
+
+# Foundry build artifacts
+contracts/out/
+contracts/cache/
+contracts/foundry.lock
+
+# Logs
+observer.log
+observer.pid
