@@ -69,10 +69,32 @@ async fn main() -> Result<()> {
     info!("Connected to chain {chain_id}, block {block}");
 
     // Channel: listener -> processor
-    let (pool_tx, pool_rx) = mpsc::channel::<NewPool>(100);
+    let (pool_tx, pool_rx) = mpsc::channel::<NewPool>(500);
 
     // Channel: processor -> price tracker
-    let (price_tx, price_rx) = mpsc::channel(100);
+    let (price_tx, price_rx) = mpsc::channel(500);
+
+    // Run backfill if requested (--backfill or --backfill 24)
+    let backfill_hours = parse_backfill_arg();
+    if let Some(hours) = backfill_hours {
+        let blocks_per_hour = 1800u64; // Base ~2s blocks
+        let from_block = block.saturating_sub(hours * blocks_per_hour);
+        let dex_addrs = config.dex_addresses();
+
+        info!("Starting backfill: last {hours}h ({from_block}..{block})");
+        match listener::backfill_pools(
+            http_provider.clone(),
+            &dex_addrs,
+            pool_tx.clone(),
+            from_block,
+            block,
+        )
+        .await
+        {
+            Ok(count) => info!("Backfill sent {count} pools for processing"),
+            Err(e) => error!("Backfill failed: {e}"),
+        }
+    }
 
     // Spawn pool event listener with reconnection
     let ws_url = config.rpc_ws_url.clone();
@@ -394,4 +416,16 @@ fn identify_new_token(pool: &NewPool, weth: alloy::primitives::Address) -> Optio
     } else {
         None
     }
+}
+
+/// Parse --backfill [hours] from CLI args. Returns Some(hours) if present.
+fn parse_backfill_arg() -> Option<u64> {
+    let args: Vec<String> = std::env::args().collect();
+    let pos = args.iter().position(|a| a == "--backfill")?;
+    // If next arg is a number, use it as hours; otherwise default to 24
+    let hours = args
+        .get(pos + 1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(24);
+    Some(hours)
 }

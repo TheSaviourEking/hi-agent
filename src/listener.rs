@@ -118,6 +118,94 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
     Ok(())
 }
 
+/// Backfill historical pool creation events from `from_block` to `to_block`.
+/// Uses HTTP provider (eth_getLogs) and sends results through the same channel.
+/// Processes in chunks to stay within RPC limits.
+pub async fn backfill_pools<P: Provider + Clone>(
+    provider: P,
+    dex_addresses: &DexAddresses,
+    tx: tokio::sync::mpsc::Sender<NewPool>,
+    from_block: u64,
+    to_block: u64,
+) -> Result<u64> {
+    let factories = dex_addresses.factory_addresses();
+    let event_sigs = vec![
+        IUniswapV2Factory::PairCreated::SIGNATURE_HASH,
+        IUniswapV3Factory::PoolCreated::SIGNATURE_HASH,
+        IAerodromeFactory::PoolCreated::SIGNATURE_HASH,
+    ];
+
+    // Process in chunks of 2000 blocks (Alchemy free tier limit ~10k, but be safe)
+    const CHUNK_SIZE: u64 = 2000;
+    let mut total_found = 0u64;
+    let mut current = from_block;
+
+    info!(
+        "Backfilling blocks {from_block}..{to_block} ({} blocks)",
+        to_block - from_block
+    );
+
+    while current <= to_block {
+        let chunk_end = (current + CHUNK_SIZE - 1).min(to_block);
+
+        let filter = Filter::new()
+            .address(factories.clone())
+            .event_signature(event_sigs.clone())
+            .from_block(current)
+            .to_block(chunk_end);
+
+        let logs = provider
+            .get_logs(&filter)
+            .await
+            .wrap_err_with(|| format!("Failed to get logs for blocks {current}..{chunk_end}"))?;
+
+        for log in &logs {
+            let pool = decode_log(log, dex_addresses);
+            match pool {
+                Ok(new_pool) => {
+                    if let Err(e) = tx.send(new_pool).await {
+                        error!("Failed to send backfilled pool: {e}");
+                    }
+                    total_found += 1;
+                }
+                Err(_) => {
+                    // Skip undecodable logs silently during backfill
+                }
+            }
+        }
+
+        if !logs.is_empty() {
+            debug!(
+                "Backfill {current}..{chunk_end}: found {} pools",
+                logs.len()
+            );
+        }
+
+        current = chunk_end + 1;
+    }
+
+    info!("Backfill complete: found {total_found} pools in {} blocks", to_block - from_block);
+    Ok(total_found)
+}
+
+/// Decode a log into a NewPool, determining DEX from the factory address.
+fn decode_log(
+    log: &alloy::rpc::types::Log,
+    dex_addresses: &DexAddresses,
+) -> Result<NewPool> {
+    let factory_addr = log.address();
+
+    if factory_addr == dex_addresses.uniswap_v2_factory {
+        decode_v2_pair_created(log)
+    } else if factory_addr == dex_addresses.uniswap_v3_factory {
+        decode_v3_pool_created(log)
+    } else if factory_addr == dex_addresses.aerodrome_factory {
+        decode_aerodrome_pool_created(log)
+    } else {
+        eyre::bail!("Unknown factory: {factory_addr}")
+    }
+}
+
 fn decode_v2_pair_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
     let event = log
         .log_decode::<IUniswapV2Factory::PairCreated>()
