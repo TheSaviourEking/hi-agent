@@ -136,7 +136,7 @@ pub async fn backfill_pools<P: Provider + Clone>(
     ];
 
     // Process in chunks of 2000 blocks (Alchemy free tier limit ~10k, but be safe)
-    const CHUNK_SIZE: u64 = 2000;
+    const CHUNK_SIZE: u64 = 500;
     let mut total_found = 0u64;
     let mut current = from_block;
 
@@ -154,10 +154,18 @@ pub async fn backfill_pools<P: Provider + Clone>(
             .from_block(current)
             .to_block(chunk_end);
 
-        let logs = provider
-            .get_logs(&filter)
-            .await
-            .wrap_err_with(|| format!("Failed to get logs for blocks {current}..{chunk_end}"))?;
+        let logs = match provider.get_logs(&filter).await {
+            Ok(logs) => logs,
+            Err(e) => {
+                warn!("Backfill chunk {current}..{chunk_end} failed: {e}, retrying...");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // Retry once
+                provider
+                    .get_logs(&filter)
+                    .await
+                    .wrap_err_with(|| format!("Backfill retry failed for {current}..{chunk_end}"))?
+            }
+        };
 
         for log in &logs {
             let pool = decode_log(log, dex_addresses);
@@ -182,6 +190,9 @@ pub async fn backfill_pools<P: Provider + Clone>(
         }
 
         current = chunk_end + 1;
+
+        // Small delay to avoid RPC rate limiting
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     info!("Backfill complete: found {total_found} pools in {} blocks", to_block - from_block);
