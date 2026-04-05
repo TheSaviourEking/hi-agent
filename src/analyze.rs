@@ -257,10 +257,11 @@ fn cmd_timing_analysis(conn: &Connection) -> Result<()> {
             col = column
         );
 
-        let (count, avg_change, winners): (i64, Option<f64>, i64) =
+        let (count, avg_change, winners): (i64, Option<f64>, Option<i64>) =
             conn.query_row(&sql, [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
+        let winners = winners.unwrap_or(0);
 
         println!(
             "{:<12} {:>8} {:>11} {:>12} {:>10}",
