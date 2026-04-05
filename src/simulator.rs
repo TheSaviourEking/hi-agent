@@ -48,6 +48,21 @@ sol! {
     }
 }
 
+// Aerodrome Router for swap simulation
+// Uses Route struct: {from, to, stable, factory}
+sol! {
+    #[sol(rpc)]
+    interface IAerodromeRouter {
+        struct Route {
+            address from;
+            address to;
+            bool stable;
+            address factory;
+        }
+        function getAmountsOut(uint256 amountIn, Route[] calldata routes) external view returns (uint256[] memory amounts);
+    }
+}
+
 // ERC20 for balance/allowance checks
 sol! {
     #[sol(rpc)]
@@ -546,6 +561,166 @@ pub async fn get_v3_token_price_eth<P: Provider>(
     };
 
     Ok(price)
+}
+
+// ========== Aerodrome functions ==========
+
+/// Aerodrome pools use V2-style reserves — reuse the same liquidity check.
+pub async fn get_aerodrome_pool_liquidity_eth<P: Provider>(
+    provider: &P,
+    pool: Address,
+    weth: Address,
+) -> Result<f64> {
+    // Aerodrome pools have the same getReserves/token0 interface as V2
+    get_pool_liquidity_eth(provider, pool, weth).await
+}
+
+/// Simulate buy and sell on Aerodrome via Router.getAmountsOut with Route struct.
+pub async fn simulate_aerodrome_trade<P: Provider>(
+    provider: &P,
+    token: Address,
+    _pool: Address,
+    router: Address,
+    factory: Address,
+    weth: Address,
+) -> Result<SimulationResult> {
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        simulate_aerodrome_trade_inner(provider, token, router, factory, weth),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("Aerodrome simulation timed out after {:?}", RPC_TIMEOUT))?
+}
+
+async fn simulate_aerodrome_trade_inner<P: Provider>(
+    provider: &P,
+    token: Address,
+    router: Address,
+    factory: Address,
+    weth: Address,
+) -> Result<SimulationResult> {
+    let buy_amount = U256::from(1_000_000_000_000_000u64); // 0.001 ETH
+
+    // Buy route: WETH -> token (volatile pool)
+    let buy_route = vec![IAerodromeRouter::Route {
+        from: weth,
+        to: token,
+        stable: false,
+        factory,
+    }];
+
+    let buy_call = IAerodromeRouter::getAmountsOutCall {
+        amountIn: buy_amount,
+        routes: buy_route,
+    };
+
+    let tx = TransactionRequest::default()
+        .to(router)
+        .input(buy_call.abi_encode().into());
+
+    let buy_result = provider.call(tx).await;
+
+    let tokens_out = match buy_result {
+        Ok(data) => {
+            let decoded = IAerodromeRouter::getAmountsOutCall::abi_decode_returns(&data)
+                .wrap_err("Failed to decode Aerodrome buy quote")?;
+            let amounts = decoded;
+            if amounts.len() < 2 || amounts[amounts.len() - 1] == U256::ZERO {
+                return Ok(SimulationResult {
+                    sell_simulation_passed: false,
+                    estimated_buy_tax: 100.0,
+                    estimated_sell_tax: 100.0,
+                    revert_reason: Some("Aerodrome buy returned zero".into()),
+                });
+            }
+            amounts[amounts.len() - 1]
+        }
+        Err(e) => {
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: 100.0,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some(format!("Aerodrome buy failed: {e}")),
+            });
+        }
+    };
+
+    debug!("Aerodrome buy: {buy_amount} WETH -> {tokens_out} tokens");
+
+    // Sell route: token -> WETH (volatile pool)
+    let sell_route = vec![IAerodromeRouter::Route {
+        from: token,
+        to: weth,
+        stable: false,
+        factory,
+    }];
+
+    let sell_call = IAerodromeRouter::getAmountsOutCall {
+        amountIn: tokens_out,
+        routes: sell_route,
+    };
+
+    let tx = TransactionRequest::default()
+        .to(router)
+        .input(sell_call.abi_encode().into());
+
+    let sell_result = provider.call(tx).await;
+
+    let (sell_passed, eth_back) = match sell_result {
+        Ok(data) => {
+            let decoded = IAerodromeRouter::getAmountsOutCall::abi_decode_returns(&data)
+                .wrap_err("Failed to decode Aerodrome sell quote")?;
+            let amounts = decoded;
+            if amounts.len() < 2 || amounts[amounts.len() - 1] == U256::ZERO {
+                (false, U256::ZERO)
+            } else {
+                (true, amounts[amounts.len() - 1])
+            }
+        }
+        Err(e) => {
+            warn!("Aerodrome sell simulation failed for {token}: {e}");
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: 0.0,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some(format!("Aerodrome sell failed: {e}")),
+            });
+        }
+    };
+
+    // Estimate taxes from round-trip loss
+    // Aerodrome volatile pools have 0.3% fee by default, so ~0.6% round-trip
+    let buy_f64 = u256_to_f64(buy_amount);
+    let back_f64 = u256_to_f64(eth_back);
+    let total_loss_pct = ((buy_f64 - back_f64) / buy_f64 * 100.0).max(0.0);
+    // Subtract pool fees (~0.6%) and price impact (~1%)
+    let estimated_tax = (total_loss_pct - 1.6).max(0.0);
+    let buy_tax = estimated_tax / 2.0;
+    let sell_tax = estimated_tax / 2.0;
+
+    info!(
+        "Aerodrome Token {token}: buy_tax={buy_tax:.1}%, sell_tax={sell_tax:.1}%, sell_passes={sell_passed}"
+    );
+
+    Ok(SimulationResult {
+        sell_simulation_passed: sell_passed,
+        estimated_buy_tax: buy_tax,
+        estimated_sell_tax: sell_tax,
+        revert_reason: if !sell_passed {
+            Some("Aerodrome sell returned zero — likely honeypot".into())
+        } else {
+            None
+        },
+    })
+}
+
+/// Aerodrome price — same as V2 (reserve ratio).
+pub async fn get_aerodrome_token_price_eth<P: Provider>(
+    provider: &P,
+    pool: Address,
+    weth: Address,
+) -> Result<f64> {
+    get_token_price_eth(provider, pool, weth).await
 }
 
 #[cfg(test)]

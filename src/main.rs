@@ -283,9 +283,15 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 .await
             }
             Dex::Aerodrome => {
-                warn!("Skipping simulation for Aerodrome pool (unsupported router ABI)");
-                let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
-                continue;
+                simulator::simulate_aerodrome_trade(
+                    provider,
+                    token,
+                    pool.pool_address,
+                    dex_addresses.aerodrome_router,
+                    dex_addresses.aerodrome_factory,
+                    weth,
+                )
+                .await
             }
         };
 
