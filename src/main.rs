@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod listener;
 mod price;
+mod rpc;
 mod simulator;
 mod swaps;
 mod telegram;
@@ -68,11 +69,28 @@ async fn main() -> Result<()> {
     let http_provider = ProviderBuilder::new()
         .connect_http(config.rpc_http_url.parse()?);
 
-    // Secondary provider for log queries (Ankr — no block limit on getLogs)
-    let logs_provider = Arc::new(
-        ProviderBuilder::new().connect_http(config.rpc_logs_url.parse()?),
-    );
-    info!("Logs RPC: {}", config.rpc_logs_url);
+    // RPC fallback chain for log queries — ordered by block range limit and reliability
+    let logs_chain = {
+        let mut endpoints: Vec<(&str, &'static str)> = Vec::new();
+
+        // 1. User-configured logs RPC (if set)
+        // We leak the string to get a &'static str — fine, it lives for the process lifetime
+        let user_logs: &'static str = Box::leak(config.rpc_logs_url.clone().into_boxed_str());
+        endpoints.push((user_logs, "configured"));
+
+        // 2. Public RPCs with generous getLogs limits (no API key needed)
+        if !config.is_testnet {
+            endpoints.push(("https://rpc.ankr.com/base", "Ankr"));
+            endpoints.push(("https://base.llamarpc.com", "LlamaRPC"));
+            endpoints.push(("https://mainnet.base.org", "Base Public"));
+        } else {
+            endpoints.push(("https://rpc.ankr.com/base_sepolia", "Ankr Sepolia"));
+            endpoints.push(("https://sepolia.base.org", "Base Sepolia Public"));
+        }
+
+        Arc::new(rpc::RpcChain::new(endpoints))
+    };
+    info!("Logs RPC chain: {} providers", logs_chain.len());
 
     // Verify connection
     let chain_id = http_provider.get_chain_id().await?;
@@ -170,7 +188,7 @@ async fn main() -> Result<()> {
     process_pools(
         pool_rx,
         &http_provider,
-        logs_provider,
+        logs_chain,
         db,
         &config,
         weth,
@@ -183,10 +201,10 @@ async fn main() -> Result<()> {
 }
 
 /// Process each new pool: analyze bytecode, simulate trades, log results
-async fn process_pools<P: alloy::providers::Provider + Clone + 'static, L: alloy::providers::Provider + Clone + Send + Sync + 'static>(
+async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
     mut rx: mpsc::Receiver<NewPool>,
     provider: &P,
-    logs_provider: Arc<L>,
+    logs_chain: Arc<rpc::RpcChain>,
     db: Arc<Database>,
     config: &Config,
     weth: alloy::primitives::Address,
@@ -338,39 +356,53 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static, L: alloy
             }
         };
 
-        // Step 4: Make trade decision (bytecode + liquidity + simulation)
-        let would_buy = bytecode_analysis.safety_score >= config.safety_score_threshold
+        // Step 4: Basic checks passed — this is a CANDIDATE
+        // Don't label WOULD BUY yet. Wait for swap analysis (2 min).
+        let passes_basic = bytecode_analysis.safety_score >= config.safety_score_threshold
             && simulation.sell_simulation_passed
             && simulation.estimated_buy_tax <= config.max_buy_tax_pct
             && simulation.estimated_sell_tax <= config.max_sell_tax_pct
             && liquidity_eth >= config.min_liquidity_eth;
 
-        let _ = db.update_trade_decision(
-            &token_str,
-            would_buy,
-            bytecode_analysis.safety_score,
-        );
-
-        if would_buy {
+        if !passes_basic {
+            let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
+        } else {
             info!(
-                "WOULD BUY {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%)",
+                "CANDIDATE {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%) — awaiting swap analysis",
                 bytecode_analysis.safety_score,
                 simulation.estimated_buy_tax,
                 simulation.estimated_sell_tax,
             );
 
-            // Schedule delayed swap analysis (2 min) — gives time for real trading activity
-            let swap_provider = logs_provider.clone();
+            // Notify that we found a candidate (swap verdict follows in 2 min)
+            tg.send(&format!(
+                "CANDIDATE on {}\n\
+                 Token: <code>{token_str}</code>\n\
+                 Score: {}/100 | Liq: {liquidity_eth:.2} ETH\n\
+                 Buy tax: {:.1}% | Sell tax: {:.1}%\n\
+                 Swap analysis in 2 min...",
+                pool.dex,
+                bytecode_analysis.safety_score,
+                simulation.estimated_buy_tax,
+                simulation.estimated_sell_tax,
+            ))
+            .await;
+
+            // Schedule swap analysis after 2 min, then make final decision
+            let swap_provider = logs_chain.clone();
             let swap_db = db.clone();
             let swap_tg = tg.clone();
             let swap_pool = pool.pool_address;
             let swap_token_str = token_str.clone();
             let swap_block = pool.block_number;
+            let swap_score = bytecode_analysis.safety_score;
+            let swap_liq = liquidity_eth;
+            let swap_buy_tax = simulation.estimated_buy_tax;
+            let swap_sell_tax = simulation.estimated_sell_tax;
             let weth_is_token0 = pool.token0 == weth;
             let swap_dex = pool.dex.as_str().to_string();
 
             tokio::spawn(async move {
-                // Wait 2 minutes for trading activity to accumulate
                 tokio::time::sleep(std::time::Duration::from_secs(120)).await;
 
                 let swap_result = swaps::analyze_swaps(
@@ -382,70 +414,55 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static, L: alloy
                 )
                 .await;
 
-                match swap_result {
-                    Ok(sa) if sa.total_swaps > 0 => {
-                        info!(
-                            "Delayed swap check {swap_token_str}: {}/{} buy/sell, {} wallets, sell_vol={:.1}%, manipulation={}",
-                            sa.buys, sa.sells, sa.unique_wallets, sa.sell_volume_pct, sa.manipulation_score,
-                        );
+                let sa = swap_result.unwrap_or_default();
+                let _ = swap_db.update_swap_analysis(&swap_token_str, &sa);
 
-                        let _ = swap_db.update_swap_analysis(&swap_token_str, &sa);
+                if sa.total_swaps > 0 {
+                    info!(
+                        "Swap verdict {swap_token_str}: {}/{} buy/sell, {} wallets, sell_vol={:.1}%, manipulation={}",
+                        sa.buys, sa.sells, sa.unique_wallets, sa.sell_volume_pct, sa.manipulation_score,
+                    );
+                }
 
-                        if sa.manipulation_score >= 60 {
-                            warn!(
-                                "MANIPULATION DETECTED {swap_token_str}: score={} (buys={}, sells={}, wallets={})",
-                                sa.manipulation_score, sa.buys, sa.sells, sa.unique_wallets,
-                            );
+                let manipulation_ok = sa.manipulation_score < 60;
 
-                            // Downgrade trade decision
-                            let _ = swap_db.update_trade_decision(&swap_token_str, false, 0);
+                if manipulation_ok {
+                    // FINAL VERDICT: WOULD BUY
+                    let _ = swap_db.update_trade_decision(&swap_token_str, true, swap_score);
 
-                            // Alert via Telegram
-                            swap_tg.send(&format!(
-                                "MANIPULATION WARNING\n\
-                                 Token: <code>{swap_token_str}</code>\n\
-                                 DEX: {swap_dex}\n\
-                                 Score: {}/100\n\
-                                 Buys: {} | Sells: {}\n\
-                                 Unique wallets: {}\n\
-                                 Sell volume: {:.1}%\n\
-                                 Repeat buyers: {}\n\
-                                 Previously marked as WOULD BUY — now downgraded",
-                                sa.manipulation_score,
-                                sa.buys, sa.sells,
-                                sa.unique_wallets,
-                                sa.sell_volume_pct,
-                                sa.repeat_buyers,
-                            )).await;
-                        } else {
-                            // Send swap metrics alongside the original alert
-                            swap_tg.send(&format!(
-                                "Swap check for <code>{swap_token_str}</code>\n\
-                                 Buys: {} | Sells: {} | Wallets: {}\n\
-                                 Sell vol: {:.1}% | Manipulation: {}/100",
-                                sa.buys, sa.sells, sa.unique_wallets,
-                                sa.sell_volume_pct, sa.manipulation_score,
-                            )).await;
-                        }
-                    }
-                    Ok(_) => {
-                        debug!("No swaps found for {swap_token_str} after 2 min");
-                    }
-                    Err(e) => {
-                        warn!("Delayed swap analysis failed for {swap_token_str}: {e}");
-                    }
+                    info!("WOULD BUY {swap_token_str} (manipulation={}, swaps={})", sa.manipulation_score, sa.total_swaps);
+
+                    swap_tg.send(&format!(
+                        "<b>WOULD BUY</b> on {swap_dex}\n\
+                         Token: <code>{swap_token_str}</code>\n\
+                         Score: {swap_score}/100 | Liq: {swap_liq:.2} ETH\n\
+                         Buy tax: {swap_buy_tax:.1}% | Sell tax: {swap_sell_tax:.1}%\n\
+                         Swaps: {} buy / {} sell | {} wallets\n\
+                         Sell vol: {:.1}% | Manipulation: {}/100\n\
+                         <a href=\"https://basescan.org/address/{swap_token_str}\">BaseScan</a> | \
+                         <a href=\"https://dexscreener.com/base/{swap_token_str}\">DexScreener</a>",
+                        sa.buys, sa.sells, sa.unique_wallets,
+                        sa.sell_volume_pct, sa.manipulation_score,
+                    )).await;
+                } else {
+                    // FINAL VERDICT: REJECTED
+                    let _ = swap_db.update_trade_decision(&swap_token_str, false, swap_score);
+
+                    warn!(
+                        "REJECTED {swap_token_str}: manipulation={} (buys={}, sells={}, wallets={})",
+                        sa.manipulation_score, sa.buys, sa.sells, sa.unique_wallets,
+                    );
+
+                    swap_tg.send(&format!(
+                        "REJECTED (manipulation)\n\
+                         Token: <code>{swap_token_str}</code>\n\
+                         Buys: {} | Sells: {} | Wallets: {}\n\
+                         Sell vol: {:.1}% | Score: {}/100",
+                        sa.buys, sa.sells, sa.unique_wallets,
+                        sa.sell_volume_pct, sa.manipulation_score,
+                    )).await;
                 }
             });
-
-            tg.alert_would_buy(
-                &token_str,
-                pool.dex.as_str(),
-                bytecode_analysis.safety_score,
-                liquidity_eth,
-                simulation.estimated_buy_tax,
-                simulation.estimated_sell_tax,
-            )
-            .await;
 
             // Get discovery price
             let price_result = if is_v3 {
@@ -457,18 +474,10 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static, L: alloy
                 let _ = db.update_discovery_price(&token_str, price);
             }
 
-            // Schedule price tracking
+            // Schedule price tracking (for all candidates, regardless of swap verdict)
             let _ = price_tx
                 .send((token, pool.pool_address, weth))
                 .await;
-        } else {
-            info!(
-                "SKIP {token_str} (score={}, sell_ok={}, buy_tax={:.1}%, sell_tax={:.1}%, liq={liquidity_eth:.2})",
-                bytecode_analysis.safety_score,
-                simulation.sell_simulation_passed,
-                simulation.estimated_buy_tax,
-                simulation.estimated_sell_tax,
-            );
         }
     }
 }

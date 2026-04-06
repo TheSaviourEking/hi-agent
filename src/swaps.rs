@@ -1,11 +1,12 @@
 use alloy::primitives::{Address, U256};
-use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
-use eyre::{Result, WrapErr};
+use eyre::Result;
 use std::collections::HashSet;
 use tracing::{debug, warn};
+
+use crate::rpc::RpcChain;
 
 // Uniswap V2/Aerodrome Swap event
 sol! {
@@ -61,14 +62,14 @@ impl Default for SwapAnalysis {
 /// Analyze recent swap events on a pool to detect manipulation.
 /// Looks at swaps from `from_block` to current block.
 /// `weth_is_token0` indicates which side of the pair is WETH.
-pub async fn analyze_swaps<P: Provider>(
-    provider: &P,
+pub async fn analyze_swaps(
+    rpc: &RpcChain,
     pool: Address,
     weth: Address,
     weth_is_token0: bool,
     from_block: u64,
 ) -> Result<SwapAnalysis> {
-    let current_block = provider.get_block_number().await?;
+    let current_block = rpc.get_block_number().await?;
 
     // Don't scan more than 200 blocks back (~6.5 min on Base)
     let scan_from = from_block.max(current_block.saturating_sub(200));
@@ -86,7 +87,7 @@ pub async fn analyze_swaps<P: Provider>(
             .from_block(current)
             .to_block(chunk_end);
 
-        match provider.get_logs(&filter).await {
+        match rpc.get_logs(&filter).await {
             Ok(logs) => {
                 for log in logs {
                     if let Ok(event) = log.log_decode::<IUniswapV2Pair::Swap>() {
