@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, Uint, U256, B256, keccak256, map::HashMap};
+use alloy::primitives::{Address, Uint, U256, B256, keccak256};
 use alloy::providers::Provider;
 use alloy::rpc::types::{state::{AccountOverride, StateOverride}, TransactionRequest};
 use alloy::sol;
@@ -758,16 +758,6 @@ pub async fn check_lp_lock<P: Provider>(
     Ok((is_locked, unlocked_pct))
 }
 
-/// Aerodrome pools use V2-style reserves — reuse the same liquidity check.
-pub async fn get_aerodrome_pool_liquidity_eth<P: Provider>(
-    provider: &P,
-    pool: Address,
-    weth: Address,
-) -> Result<f64> {
-    // Aerodrome pools have the same getReserves/token0 interface as V2
-    get_pool_liquidity_eth(provider, pool, weth).await
-}
-
 /// Simulate buy and sell on Aerodrome via Router.getAmountsOut with Route struct.
 pub async fn simulate_aerodrome_trade<P: Provider>(
     provider: &P,
@@ -907,14 +897,6 @@ async fn simulate_aerodrome_trade_inner<P: Provider>(
     })
 }
 
-/// Aerodrome price — same as V2 (reserve ratio).
-pub async fn get_aerodrome_token_price_eth<P: Provider>(
-    provider: &P,
-    pool: Address,
-    weth: Address,
-) -> Result<f64> {
-    get_token_price_eth(provider, pool, weth).await
-}
 
 #[cfg(test)]
 mod tests {

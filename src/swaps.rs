@@ -4,7 +4,7 @@ use alloy::sol;
 use alloy::sol_types::SolEvent;
 use eyre::Result;
 use std::collections::HashSet;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::rpc::RpcChain;
 
@@ -31,10 +31,10 @@ pub struct SwapAnalysis {
     pub sells: u32,
     pub buy_pct: f64,
     pub unique_wallets: u32,
-    pub unique_buyers: u32,
-    pub unique_sellers: u32,
-    pub buy_volume_eth: f64,
-    pub sell_volume_eth: f64,
+    #[allow(dead_code)] pub unique_buyers: u32,
+    #[allow(dead_code)] pub unique_sellers: u32,
+    #[allow(dead_code)] pub buy_volume_eth: f64,
+    #[allow(dead_code)] pub sell_volume_eth: f64,
     pub sell_volume_pct: f64,       // sell_volume / total_volume * 100
     pub repeat_buyers: u32,          // wallets that bought more than once
     pub manipulation_score: u8,      // 0-100, higher = more suspicious
@@ -65,7 +65,7 @@ impl Default for SwapAnalysis {
 pub async fn analyze_swaps(
     rpc: &RpcChain,
     pool: Address,
-    weth: Address,
+    _weth: Address,
     weth_is_token0: bool,
     from_block: u64,
     liquidity_eth: f64,
@@ -279,7 +279,7 @@ fn u256_to_f64(value: U256) -> f64 {
 }
 
 struct SwapEvent {
-    sender: Address,
+    #[allow(dead_code)] sender: Address,
     to: Address,
     is_buy: bool,
     eth_amount: U256,
