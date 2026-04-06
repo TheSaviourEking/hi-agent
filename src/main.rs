@@ -389,6 +389,20 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
         };
 
+        // Step 3b: Check LP lock status
+        let (lp_locked, deployer_lp_pct) = simulator::check_lp_lock(
+            provider,
+            pool.pool_address,
+            None, // TODO: get deployer from contract creator
+        )
+        .await
+        .unwrap_or((false, 100.0));
+
+        info!(
+            "LP lock: locked={lp_locked}, deployer_holds={deployer_lp_pct:.0}%"
+        );
+        let _ = db.update_lp_lock(&token_str, lp_locked, deployer_lp_pct);
+
         // Step 4: Basic checks — read live thresholds (may be changed via Telegram)
         let live_threshold = tg.get_safety_threshold();
         let live_min_liq = tg.get_min_liquidity();
@@ -412,11 +426,13 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             );
 
             // Notify that we found a candidate (swap verdict follows in 2 min)
+            let lp_status = if lp_locked { "LOCKED" } else { "UNLOCKED" };
             tg.send_candidate(&format!(
                 "CANDIDATE on {}\n\
                  Token: <code>{token_str}</code>\n\
                  Score: {}/100 | Liq: {liquidity_eth:.2} ETH\n\
                  Buy tax: {:.1}% | Sell tax: {:.1}%\n\
+                 LP: {lp_status} (deployer holds {deployer_lp_pct:.0}%)\n\
                  Swap analysis in 2 min...",
                 pool.dex,
                 bytecode_analysis.safety_score,
@@ -448,6 +464,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                     weth,
                     weth_is_token0,
                     swap_block,
+                    swap_liq,
                 )
                 .await;
 

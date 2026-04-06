@@ -565,6 +565,72 @@ pub async fn get_v3_token_price_eth<P: Provider>(
 
 // ========== Aerodrome functions ==========
 
+/// Check if pool LP tokens are locked (sent to a known lock/burn address).
+/// Returns (is_locked, deployer_lp_pct) — deployer_lp_pct is how much of total LP the deployer holds.
+pub async fn check_lp_lock<P: Provider>(
+    provider: &P,
+    pool: Address,
+    deployer: Option<Address>,
+) -> Result<(bool, f64)> {
+    // Known burn/lock addresses
+    let burn_addresses: Vec<Address> = vec![
+        "0x0000000000000000000000000000000000000000".parse().unwrap(),
+        "0x000000000000000000000000000000000000dEaD".parse().unwrap(),
+    ];
+
+    // Get total LP supply
+    let supply_call = IERC20::totalSupplyCall {};
+    let tx = TransactionRequest::default()
+        .to(pool)
+        .input(supply_call.abi_encode().into());
+    let result = provider.call(tx).await.wrap_err("LP totalSupply failed")?;
+    let total_supply = IERC20::totalSupplyCall::abi_decode_returns(&result)
+        .wrap_err("Failed to decode LP totalSupply")?;
+
+    if total_supply == U256::ZERO {
+        return Ok((false, 100.0));
+    }
+
+    // Check how much LP is in burn/lock addresses
+    let mut locked_amount = U256::ZERO;
+    for addr in &burn_addresses {
+        let bal_call = IERC20::balanceOfCall { account: *addr };
+        let tx = TransactionRequest::default()
+            .to(pool)
+            .input(bal_call.abi_encode().into());
+        if let Ok(result) = provider.call(tx).await {
+            if let Ok(bal) = IERC20::balanceOfCall::abi_decode_returns(&result) {
+                locked_amount += bal;
+            }
+        }
+    }
+
+    let locked_pct = u256_to_f64(locked_amount) / u256_to_f64(total_supply) * 100.0;
+    let is_locked = locked_pct > 90.0; // >90% of LP sent to burn = effectively locked
+
+    // If we know the deployer, check their LP balance
+    let deployer_pct = if let Some(deployer) = deployer {
+        let bal_call = IERC20::balanceOfCall { account: deployer };
+        let tx = TransactionRequest::default()
+            .to(pool)
+            .input(bal_call.abi_encode().into());
+        match provider.call(tx).await {
+            Ok(result) => {
+                if let Ok(bal) = IERC20::balanceOfCall::abi_decode_returns(&result) {
+                    u256_to_f64(bal) / u256_to_f64(total_supply) * 100.0
+                } else {
+                    0.0
+                }
+            }
+            Err(_) => 0.0,
+        }
+    } else {
+        0.0
+    };
+
+    Ok((is_locked, deployer_pct))
+}
+
 /// Aerodrome pools use V2-style reserves — reuse the same liquidity check.
 pub async fn get_aerodrome_pool_liquidity_eth<P: Provider>(
     provider: &P,

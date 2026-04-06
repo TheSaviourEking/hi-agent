@@ -68,6 +68,7 @@ pub async fn analyze_swaps(
     weth: Address,
     weth_is_token0: bool,
     from_block: u64,
+    liquidity_eth: f64,
 ) -> Result<SwapAnalysis> {
     let current_block = rpc.get_block_number().await?;
 
@@ -178,11 +179,15 @@ pub async fn analyze_swaps(
 
     // Calculate manipulation score
     let manipulation_score = calculate_manipulation_score(
+        buys,
+        sells,
         buy_pct,
         all_wallets.len() as u32,
         sell_vol_pct,
         repeat_buyers,
         total,
+        buy_vol_eth,
+        liquidity_eth,
     );
 
     Ok(SwapAnalysis {
@@ -203,44 +208,69 @@ pub async fn analyze_swaps(
 
 /// Score from 0 (clean) to 100 (definitely manipulated)
 fn calculate_manipulation_score(
+    buys: u32,
+    sells: u32,
     buy_pct: f64,
     unique_wallets: u32,
     sell_vol_pct: f64,
     repeat_buyers: u32,
     total_swaps: u32,
+    buy_volume_eth: f64,
+    liquidity_eth: f64,
 ) -> u8 {
     let mut score: f64 = 0.0;
 
-    // Buy ratio: >80% buys is suspicious, >90% is very suspicious
-    if buy_pct > 90.0 {
-        score += 35.0;
-    } else if buy_pct > 80.0 {
-        score += 20.0;
+    // CRITICAL: Zero sells with multiple buys = classic rug setup
+    // PERK pattern: 6 buys, 0 sells, 6 wallets — looks "diverse" but nobody exits
+    if sells == 0 && buys >= 3 {
+        score += 40.0;
+    } else if sells == 0 && buys >= 1 {
+        score += 25.0;
+    }
+
+    // Buy ratio: >90% buys is suspicious (only counts if we have sells to compare)
+    if sells > 0 {
+        if buy_pct > 90.0 {
+            score += 25.0;
+        } else if buy_pct > 80.0 {
+            score += 15.0;
+        }
     }
 
     // Few unique wallets relative to transactions
     if total_swaps > 5 && unique_wallets < 5 {
-        score += 25.0;
+        score += 20.0;
     } else if total_swaps > 10 && unique_wallets < 8 {
-        score += 15.0;
+        score += 10.0;
     }
 
-    // Very low sell volume
-    if sell_vol_pct < 5.0 && total_swaps > 5 {
-        score += 25.0;
-    } else if sell_vol_pct < 15.0 && total_swaps > 5 {
+    // Very low sell volume relative to buy volume
+    if sell_vol_pct < 5.0 && total_swaps > 3 {
+        score += 20.0;
+    } else if sell_vol_pct < 15.0 && total_swaps > 3 {
         score += 10.0;
+    }
+
+    // Volume vs liquidity ratio: if total buy volume < 10% of pool liquidity,
+    // the price is artificial — set by the pool ratio, not real demand
+    if liquidity_eth > 0.0 && buy_volume_eth > 0.0 {
+        let vol_liq_ratio = buy_volume_eth / liquidity_eth;
+        if vol_liq_ratio < 0.05 {
+            score += 20.0; // Volume < 5% of liquidity — very artificial
+        } else if vol_liq_ratio < 0.10 {
+            score += 10.0; // Volume < 10% of liquidity — suspicious
+        }
     }
 
     // Repeat buyers (wash trading signal)
     if repeat_buyers > 3 {
-        score += 20.0;
+        score += 15.0;
     } else if repeat_buyers > 1 {
-        score += 10.0;
+        score += 8.0;
     }
 
-    // Too few transactions to judge — reduce confidence
-    if total_swaps < 3 {
+    // Too few transactions to judge — reduce confidence (but not below zero-sell score)
+    if total_swaps < 3 && sells > 0 {
         score *= 0.5;
     }
 

@@ -91,6 +91,10 @@ impl Database {
                 swap_repeat_buyers INTEGER,
                 swap_manipulation_score INTEGER,
 
+                -- LP lock status
+                lp_locked INTEGER,
+                deployer_lp_pct REAL,
+
                 -- rug detection
                 liquidity_removed INTEGER DEFAULT 0,
                 liquidity_removed_at TEXT,
@@ -180,6 +184,21 @@ impl Database {
                 sim.estimated_sell_tax,
                 token_address,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Update LP lock status
+    pub fn update_lp_lock(
+        &self,
+        token_address: &str,
+        is_locked: bool,
+        deployer_lp_pct: f64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tokens SET lp_locked = ?1, deployer_lp_pct = ?2 WHERE token_address = ?3",
+            params![is_locked as i32, deployer_lp_pct, token_address],
         )?;
         Ok(())
     }
