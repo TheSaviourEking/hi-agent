@@ -203,6 +203,17 @@ impl Database {
         Ok(())
     }
 
+    /// Mark a rug signal detected by the sentinel
+    pub fn mark_rug_signal(&self, token_address: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let time_str = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE tokens SET liquidity_removed = 1, liquidity_removed_at = ?1 WHERE token_address = ?2 AND liquidity_removed = 0",
+            params![time_str, token_address],
+        )?;
+        Ok(())
+    }
+
     /// Update swap analysis results
     pub fn update_swap_analysis(
         &self,

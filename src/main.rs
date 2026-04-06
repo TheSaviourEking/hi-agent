@@ -4,6 +4,7 @@ mod db;
 mod listener;
 mod price;
 mod rpc;
+mod sentinel;
 mod simulator;
 mod swaps;
 mod telegram;
@@ -69,6 +70,14 @@ async fn main() -> Result<()> {
             tg_listener.run_command_listener().await;
         });
     }
+
+    // Create LP sentinel watchlist
+    let dex_addrs = config.dex_addresses();
+    let watchlist = Arc::new(sentinel::WatchList::new(vec![
+        dex_addrs.uniswap_v2_router,
+        dex_addrs.uniswap_v3_quoter, // V3 uses different removal path but watch anyway
+        dex_addrs.aerodrome_router,
+    ]));
 
     // Create HTTP provider for eth_call simulations
     // (WebSocket is created inside the listener reconnection loop)
@@ -180,6 +189,36 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Spawn LP sentinel (dedicated WebSocket for pre-rug detection)
+    {
+        let sentinel_ws_url = config.rpc_ws_url.clone();
+        let sentinel_watchlist = watchlist.clone();
+        let sentinel_db = db.clone();
+        let sentinel_tg = tg.clone();
+        tokio::spawn(async move {
+            loop {
+                let ws = WsConnect::new(&sentinel_ws_url);
+                match ProviderBuilder::new().connect_ws(ws).await {
+                    Ok(provider) => {
+                        info!("LP sentinel WebSocket connected");
+                        if let Err(e) = sentinel::run_sentinel(
+                            provider,
+                            sentinel_watchlist.clone(),
+                            sentinel_db.clone(),
+                            sentinel_tg.clone(),
+                        ).await {
+                            warn!("LP sentinel error: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        warn!("LP sentinel WebSocket failed: {e}");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
+
     // Spawn price tracker
     let price_provider = http_provider.clone();
     let price_db = db.clone();
@@ -228,6 +267,7 @@ async fn main() -> Result<()> {
             weth,
             price_tx,
             tg,
+            watchlist,
         ) => {
             warn!("Processing loop ended unexpectedly");
         }
@@ -255,6 +295,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
         Dex,
     )>,
     tg: Arc<telegram::Telegram>,
+    watchlist: Arc<sentinel::WatchList>,
 ) {
     let dex_addresses = Arc::new(config.dex_addresses());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
@@ -279,6 +320,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
         let logs_chain = logs_chain.clone();
         let dex_addresses = dex_addresses.clone();
         let price_tx = price_tx.clone();
+        let watchlist = watchlist.clone();
 
         tokio::spawn(async move {
         let _permit = permit; // held until task completes
@@ -457,6 +499,20 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
                 simulation.estimated_buy_tax,
                 simulation.estimated_sell_tax,
             );
+
+            // Register with LP sentinel for pre-rug monitoring
+            let router_for_sentinel = match pool.dex {
+                Dex::UniswapV2 => dex_addresses.uniswap_v2_router,
+                Dex::UniswapV3 => dex_addresses.uniswap_v3_quoter,
+                Dex::Aerodrome => dex_addresses.aerodrome_router,
+            };
+            watchlist.watch(sentinel::WatchedPool {
+                token_address: token,
+                pool_address: pool.pool_address,
+                router_address: router_for_sentinel,
+                discovered_block: pool.block_number,
+                discovered_at: pool.discovered_at,
+            });
 
             // Notify that we found a candidate (swap verdict follows in 2 min)
             let lp_status = if lp_locked { "LOCKED" } else { "UNLOCKED" };
