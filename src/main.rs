@@ -76,25 +76,46 @@ async fn main() -> Result<()> {
         .connect_http(config.rpc_http_url.parse()?);
 
     // RPC fallback chain for log queries — ordered by block range limit and reliability
+    // Build RPC fallback chain — ordered by getLogs block range limit
+    // Best providers first, public fallbacks last
     let logs_chain = {
-        let mut endpoints: Vec<(&str, &'static str)> = Vec::new();
+        let mut endpoints: Vec<(String, &'static str)> = Vec::new();
 
-        // 1. User-configured logs RPC (if set)
-        // We leak the string to get a &'static str — fine, it lives for the process lifetime
-        let user_logs: &'static str = Box::leak(config.rpc_logs_url.clone().into_boxed_str());
-        endpoints.push((user_logs, "configured"));
-
-        // 2. Public RPCs with generous getLogs limits (no API key needed)
         if !config.is_testnet {
-            endpoints.push(("https://rpc.ankr.com/base", "Ankr"));
-            endpoints.push(("https://base.llamarpc.com", "LlamaRPC"));
-            endpoints.push(("https://mainnet.base.org", "Base Public"));
+            // 1. Ankr — up to 10K blocks per getLogs (best for log queries)
+            if let Ok(key) = std::env::var("ANKR_API_KEY") {
+                endpoints.push((format!("https://rpc.ankr.com/base/{key}"), "Ankr"));
+            }
+
+            // 2. QuickNode — up to 10K blocks per getLogs
+            if let Ok(url) = std::env::var("QUICKNODE_URL") {
+                endpoints.push((url, "QuickNode"));
+            }
+
+            // 3. Alchemy — 10 blocks per getLogs on free tier, but works for small ranges
+            endpoints.push((config.rpc_http_url.clone(), "Alchemy"));
+
+            // 4. Public RPCs — no API key, rate limited but always available
+            endpoints.push(("https://base.llamarpc.com".into(), "LlamaRPC"));
+            endpoints.push(("https://base.drpc.org".into(), "dRPC"));
+            endpoints.push(("https://mainnet.base.org".into(), "Base Public"));
         } else {
-            endpoints.push(("https://rpc.ankr.com/base_sepolia", "Ankr Sepolia"));
-            endpoints.push(("https://sepolia.base.org", "Base Sepolia Public"));
+            if let Ok(key) = std::env::var("ANKR_API_KEY") {
+                endpoints.push((format!("https://rpc.ankr.com/base_sepolia/{key}"), "Ankr Sepolia"));
+            }
+            endpoints.push((config.rpc_http_url.clone(), "Alchemy Sepolia"));
+            endpoints.push(("https://sepolia.base.org".into(), "Base Sepolia Public"));
         }
 
-        Arc::new(rpc::RpcChain::new(endpoints))
+        let static_endpoints: Vec<(&str, &'static str)> = endpoints
+            .into_iter()
+            .map(|(url, label)| {
+                let leaked: &'static str = Box::leak(url.into_boxed_str());
+                (leaked, label)
+            })
+            .collect();
+
+        Arc::new(rpc::RpcChain::new(static_endpoints))
     };
     info!("Logs RPC chain: {} providers", logs_chain.len());
 

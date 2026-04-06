@@ -93,7 +93,6 @@ impl DexAddresses {
 pub struct Config {
     pub rpc_ws_url: String,
     pub rpc_http_url: String,
-    pub rpc_logs_url: String, // Secondary RPC for log queries (no block limit)
     pub min_liquidity_eth: f64,
     pub max_buy_tax_pct: f64,
     pub max_sell_tax_pct: f64,
@@ -142,19 +141,9 @@ impl Config {
         let rpc_http_url = std::env::var(http_key)
             .wrap_err_with(|| format!("{http_key} not set"))?;
 
-        // Secondary RPC for log queries — defaults to Ankr (no block limit on free tier)
-        let default_logs_rpc = if is_testnet {
-            "https://rpc.ankr.com/base_sepolia"
-        } else {
-            "https://rpc.ankr.com/base"
-        };
-        let rpc_logs_url = std::env::var("RPC_LOGS_URL")
-            .unwrap_or_else(|_| default_logs_rpc.to_string());
-
         Ok(Self {
             rpc_ws_url,
             rpc_http_url,
-            rpc_logs_url,
             min_liquidity_eth: parse_env_or("MIN_LIQUIDITY_ETH", 0.5),
             max_buy_tax_pct: parse_env_or("MAX_BUY_TAX_PCT", 10.0),
             max_sell_tax_pct: parse_env_or("MAX_SELL_TAX_PCT", 10.0),
