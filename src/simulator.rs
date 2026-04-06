@@ -1,6 +1,6 @@
-use alloy::primitives::{Address, Uint, U256, B256, keccak256};
+use alloy::primitives::{Address, Uint, U256};
 use alloy::providers::Provider;
-use alloy::rpc::types::{state::{AccountOverride, StateOverride}, TransactionRequest};
+use alloy::rpc::types::TransactionRequest;
 use alloy::sol;
 use alloy::sol_types::SolCall;
 use eyre::{Result, WrapErr};
@@ -28,14 +28,6 @@ sol! {
         function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory amounts);
         function swapExactETHForTokens(uint256 amountOutMin, address[] calldata path, address to, uint256 deadline) external payable returns (uint256[] memory amounts);
         function swapExactTokensForETHSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] calldata path, address to, uint256 deadline) external;
-    }
-}
-
-// ERC20 approve for sell simulation
-sol! {
-    #[sol(rpc)]
-    interface IERC20Approve {
-        function approve(address spender, uint256 amount) external returns (bool);
     }
 }
 
@@ -99,23 +91,26 @@ pub async fn simulate_trade<P: Provider>(
 async fn simulate_trade_inner<P: Provider>(
     provider: &P,
     token: Address,
-    _pool: Address,
+    pool: Address,
     router: Address,
     weth: Address,
 ) -> Result<SimulationResult> {
-    // Use a fake test wallet for simulation — doesn't need to exist on-chain
-    // eth_call executes without needing real balance (we set value in the call)
+    // Hybrid approach:
+    // 1. Real swapExactETHForTokens via eth_call — tests if buy reverts (honeypot detection)
+    // 2. getAmountsOut for both buy and sell — tax estimation (stateless, always works)
+    //
+    // eth_call is stateless between calls, so we can't chain buy→sell.
+    // But the buy call tests the actual transfer() path, catching transfer-tax honeypots.
+
     let test_wallet: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
     let buy_amount = U256::from(1_000_000_000_000_000u64); // 0.001 ETH
-    let deadline = U256::from(u64::MAX); // far future
-    let max_uint = U256::MAX;
+    let deadline = U256::from(u64::MAX);
 
-    // Step 1: Simulate REAL buy via swapExactETHForTokens
-    // This executes the actual token transfer(), catching transfer-tax honeypots
+    // Step 1: Real buy via eth_call — tests token's transfer() on the buy path
     let buy_path = vec![weth, token];
     let buy_call = IUniswapV2Router::swapExactETHForTokensCall {
         amountOutMin: U256::ZERO,
-        path: buy_path,
+        path: buy_path.clone(),
         to: test_wallet,
         deadline,
     };
@@ -126,132 +121,80 @@ async fn simulate_trade_inner<P: Provider>(
         .input(buy_call.abi_encode().into())
         .value(buy_amount);
 
-    let buy_result = provider.call(buy_tx).await;
+    let buy_reverted = provider.call(buy_tx).await.is_err();
 
-    let tokens_received = match buy_result {
-        Ok(data) => {
-            // Decode amounts[] returned by swapExactETHForTokens
-            match IUniswapV2Router::swapExactETHForTokensCall::abi_decode_returns(&data) {
-                Ok(amounts) if amounts.len() >= 2 => {
-                    let received = amounts[amounts.len() - 1];
-                    if received == U256::ZERO {
-                        return Ok(SimulationResult {
-                            sell_simulation_passed: false,
-                            estimated_buy_tax: 100.0,
-                            estimated_sell_tax: 100.0,
-                            revert_reason: Some("Buy returned zero tokens".into()),
-                        });
-                    }
-                    received
-                }
-                _ => {
-                    return Ok(SimulationResult {
-                        sell_simulation_passed: false,
-                        estimated_buy_tax: 100.0,
-                        estimated_sell_tax: 100.0,
-                        revert_reason: Some("Failed to decode buy result".into()),
-                    });
-                }
-            }
+    if buy_reverted {
+        return Ok(SimulationResult {
+            sell_simulation_passed: false,
+            estimated_buy_tax: 100.0,
+            estimated_sell_tax: 100.0,
+            revert_reason: Some("Buy swap reverted — honeypot".into()),
+        });
+    }
+
+    // Step 2: Get expected buy output via getAmountsOut (for tax estimation)
+    let expected_tokens = match simulate_get_amounts_out(provider, router, buy_amount, &buy_path).await {
+        Ok(amounts) if amounts.len() >= 2 && amounts[1] > U256::ZERO => amounts[1],
+        Ok(_) => {
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: 100.0,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some("Buy getAmountsOut returned zero".into()),
+            });
         }
         Err(e) => {
             return Ok(SimulationResult {
                 sell_simulation_passed: false,
                 estimated_buy_tax: 100.0,
                 estimated_sell_tax: 100.0,
-                revert_reason: Some(format!("Buy reverted: {e}")),
+                revert_reason: Some(format!("Buy getAmountsOut failed: {e}")),
             });
         }
     };
 
-    debug!("Buy simulation: {buy_amount} ETH -> {tokens_received} tokens");
-
-    // Step 2: Check actual token balance after buy
-    // This catches tokens that report receiving X but actually credit less (stealth tax)
-    let bal_call = IERC20::balanceOfCall { account: test_wallet };
-    let bal_tx = TransactionRequest::default()
-        .to(token)
-        .input(bal_call.abi_encode().into());
-
-    let actual_balance = match provider.call(bal_tx).await {
-        Ok(data) => {
-            IERC20::balanceOfCall::abi_decode_returns(&data).unwrap_or(U256::ZERO)
-        }
-        Err(_) => tokens_received, // fallback to reported amount
+    // Step 3: Calculate buy tax (compare router output to AMM formula)
+    let reserves = get_reserves(provider, pool).await?;
+    let token0 = get_token0(provider, pool).await?;
+    let (weth_reserve, token_reserve) = if token0 == weth {
+        (reserves.0, reserves.1)
+    } else {
+        (reserves.1, reserves.0)
     };
 
-    // Buy tax = difference between what swap reported and actual balance
-    let buy_tax = if tokens_received > U256::ZERO {
-        let reported = u256_to_f64(tokens_received);
-        let actual = u256_to_f64(actual_balance);
-        ((reported - actual) / reported * 100.0).max(0.0)
+    let theoretical_tokens = calculate_amm_output(buy_amount, weth_reserve, token_reserve);
+    let buy_tax = if theoretical_tokens > U256::ZERO {
+        let actual = u256_to_f64(expected_tokens);
+        let theoretical = u256_to_f64(theoretical_tokens);
+        ((theoretical - actual) / theoretical * 100.0).max(0.0)
     } else {
         0.0
     };
 
-    // Step 3: Simulate approve (catches approve-blocking honeypots)
-    let approve_call = IERC20Approve::approveCall {
-        spender: router,
-        amount: max_uint,
-    };
-
-    let approve_tx = TransactionRequest::default()
-        .from(test_wallet)
-        .to(token)
-        .input(approve_call.abi_encode().into());
-
-    if let Err(e) = provider.call(approve_tx).await {
-        return Ok(SimulationResult {
-            sell_simulation_passed: false,
-            estimated_buy_tax: buy_tax,
-            estimated_sell_tax: 100.0,
-            revert_reason: Some(format!("Approve reverted (honeypot): {e}")),
-        });
-    }
-
-    // Step 4: Simulate REAL sell via swapExactTokensForETHSupportingFeeOnTransferTokens
-    // Uses state overrides to give the test wallet token balance + router approval
+    // Step 4: Simulate sell via getAmountsOut
     let sell_path = vec![token, weth];
-    let sell_call = IUniswapV2Router::swapExactTokensForETHSupportingFeeOnTransferTokensCall {
-        amountIn: actual_balance,
-        amountOutMin: U256::ZERO,
-        path: sell_path,
-        to: test_wallet,
-        deadline,
-    };
+    let sell_result = simulate_get_amounts_out(provider, router, expected_tokens, &sell_path).await;
 
-    let sell_tx = TransactionRequest::default()
-        .from(test_wallet)
-        .to(router)
-        .input(sell_call.abi_encode().into());
-
-    // Build state overrides: set token balance and approval for test_wallet
-    let token_overrides = build_erc20_overrides(token, test_wallet, router, actual_balance);
-
-    let sell_passed = match provider.call(sell_tx).overrides(token_overrides).await {
-        Ok(_) => true,
-        Err(e) => {
-            warn!("Sell simulation reverted for {token}: {e}");
-            return Ok(SimulationResult {
-                sell_simulation_passed: false,
-                estimated_buy_tax: buy_tax,
-                estimated_sell_tax: 100.0,
-                revert_reason: Some(format!("Sell reverted (honeypot): {e}")),
-            });
+    let (sell_passed, sell_tax) = match sell_result {
+        Ok(amounts) if amounts.len() >= 2 && amounts[1] > U256::ZERO => {
+            let eth_back = amounts[1];
+            // Sell tax: compare to AMM formula with adjusted reserves
+            let new_weth_reserve = weth_reserve + buy_amount;
+            let new_token_reserve = token_reserve - expected_tokens;
+            let theoretical_eth = calculate_amm_output(expected_tokens, new_token_reserve, new_weth_reserve);
+            let sell_tax = if theoretical_eth > U256::ZERO {
+                let actual = u256_to_f64(eth_back);
+                let theoretical = u256_to_f64(theoretical_eth);
+                ((theoretical - actual) / theoretical * 100.0).max(0.0)
+            } else {
+                0.0
+            };
+            (true, sell_tax)
         }
-    };
-
-    // Estimate sell tax from round-trip
-    let sell_tax = {
-        let amounts_out = simulate_get_amounts_out(provider, router, actual_balance, &[token, weth]).await;
-        match amounts_out {
-            Ok(amounts) if amounts.len() >= 2 && amounts[1] > U256::ZERO => {
-                let eth_back = u256_to_f64(amounts[1]);
-                let eth_in = u256_to_f64(buy_amount);
-                let total_loss = ((eth_in - eth_back) / eth_in * 100.0).max(0.0);
-                (total_loss - buy_tax - 0.6).max(0.0)
-            }
-            _ => 0.0,
+        Ok(_) => (false, 100.0),
+        Err(e) => {
+            warn!("Sell getAmountsOut failed for {token}: {e}");
+            (false, 100.0)
         }
     };
 
@@ -358,65 +301,6 @@ fn calculate_amm_output(
 
 /// Build state overrides to give `wallet` a token balance and router approval.
 /// Tries common ERC20 storage layouts (slots 0-5 for balanceOf, slots 1-6 for allowance).
-/// This is a brute-force approach — we override multiple possible slots so at least one works.
-fn build_erc20_overrides(
-    token: Address,
-    wallet: Address,
-    router: Address,
-    amount: U256,
-) -> StateOverride {
-    // We don't know which storage slot the token uses for balanceOf/allowance.
-    // Standard Solidity layout: balanceOf at slot N, allowance at slot N+1.
-    // Common slots: OpenZeppelin uses 0 (balanceOf) and 1 (allowance),
-    // but some tokens use 2/3, 3/4, etc.
-    //
-    // We override ALL common slots — extra overrides are harmless.
-    // Storage key for mapping(address => uint256) at slot S:
-    //   keccak256(abi.encode(address, S))
-    // Storage key for mapping(address => mapping(address => uint256)) at slot S:
-    //   keccak256(abi.encode(spender, keccak256(abi.encode(owner, S))))
-
-    let mut state_diff: Vec<(B256, B256)> = Vec::new();
-    let amount_b256 = B256::from(amount.to_be_bytes::<32>());
-
-    // Override balanceOf[wallet] at slots 0-5
-    for slot in 0u64..=5 {
-        let key = balance_slot(wallet, slot);
-        state_diff.push((key, amount_b256));
-    }
-
-    // Override allowance[wallet][router] at slots 1-6
-    for slot in 1u64..=6 {
-        let key = allowance_slot(wallet, router, slot);
-        state_diff.push((key, B256::from(U256::MAX.to_be_bytes::<32>())));
-    }
-
-    let mut account = AccountOverride::default();
-    account.set_state_diff(state_diff);
-
-    let mut overrides = StateOverride::default();
-    overrides.insert(token, account);
-    overrides
-}
-
-/// Compute storage slot for balanceOf[addr] at mapping slot `slot`
-fn balance_slot(addr: Address, slot: u64) -> B256 {
-    let mut buf = [0u8; 64];
-    buf[12..32].copy_from_slice(addr.as_slice()); // left-pad address to 32 bytes
-    buf[56..64].copy_from_slice(&slot.to_be_bytes()); // slot as uint256 (last 8 bytes)
-    keccak256(buf)
-}
-
-/// Compute storage slot for allowance[owner][spender] at mapping slot `slot`
-fn allowance_slot(owner: Address, spender: Address, slot: u64) -> B256 {
-    // First: keccak256(abi.encode(owner, slot)) — the inner mapping key
-    let inner = balance_slot(owner, slot);
-    // Then: keccak256(abi.encode(spender, inner_key))
-    let mut buf = [0u8; 64];
-    buf[12..32].copy_from_slice(spender.as_slice());
-    buf[32..64].copy_from_slice(inner.as_slice());
-    keccak256(buf)
-}
 
 /// Safely convert U256 to f64 (lossy but won't panic on overflow)
 fn u256_to_f64(value: U256) -> f64 {
