@@ -245,6 +245,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
         alloy::primitives::Address,
         alloy::primitives::Address,
         alloy::primitives::Address,
+        Dex,
     )>,
     tg: Arc<telegram::Telegram>,
 ) {
@@ -417,12 +418,13 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
 
         if !passes_basic {
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
-        } else if !lp_locked {
-            warn!(
-                "REJECTED {token_str}: LP not locked ({deployer_lp_pct:.0}% unlocked — can be rugged)"
-            );
-            let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
         } else {
+            // LP lock is a scoring factor, not a hard gate — warn but don't reject
+            if !lp_locked {
+                warn!(
+                    "LP UNLOCKED {token_str}: {deployer_lp_pct:.0}% unlocked — rug risk"
+                );
+            }
             info!(
                 "CANDIDATE {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%) — awaiting swap analysis",
                 bytecode_analysis.safety_score,
@@ -535,7 +537,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
 
             // Schedule price tracking (for all candidates, regardless of swap verdict)
             let _ = price_tx
-                .send((token, pool.pool_address, weth))
+                .send((token, pool.pool_address, weth, pool.dex))
                 .await;
         }
     }

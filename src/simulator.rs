@@ -21,11 +21,21 @@ sol! {
     }
 }
 
-// Uniswap V2 Router for swap simulation
+// Uniswap V2 Router — both view functions and actual swap functions
 sol! {
     #[sol(rpc)]
     interface IUniswapV2Router {
         function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory amounts);
+        function swapExactETHForTokens(uint256 amountOutMin, address[] calldata path, address to, uint256 deadline) external payable returns (uint256[] memory amounts);
+        function swapExactTokensForETHSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] calldata path, address to, uint256 deadline) external;
+    }
+}
+
+// ERC20 approve for sell simulation
+sol! {
+    #[sol(rpc)]
+    interface IERC20Approve {
+        function approve(address spender, uint256 amount) external returns (bool);
     }
 }
 
@@ -89,108 +99,159 @@ pub async fn simulate_trade<P: Provider>(
 async fn simulate_trade_inner<P: Provider>(
     provider: &P,
     token: Address,
-    pool: Address,
+    _pool: Address,
     router: Address,
     weth: Address,
 ) -> Result<SimulationResult> {
-    // Step 1: Get pool reserves to determine token ordering and liquidity
-    let reserves = get_reserves(provider, pool).await?;
-    let token0 = get_token0(provider, pool).await?;
+    // Use a fake test wallet for simulation — doesn't need to exist on-chain
+    // eth_call executes without needing real balance (we set value in the call)
+    let test_wallet: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
+    let buy_amount = U256::from(1_000_000_000_000_000u64); // 0.001 ETH
+    let deadline = U256::from(u64::MAX); // far future
+    let max_uint = U256::MAX;
 
-    let (weth_reserve, token_reserve) = if token0 == weth {
-        (reserves.0, reserves.1)
-    } else {
-        (reserves.1, reserves.0)
+    // Step 1: Simulate REAL buy via swapExactETHForTokens
+    // This executes the actual token transfer(), catching transfer-tax honeypots
+    let buy_path = vec![weth, token];
+    let buy_call = IUniswapV2Router::swapExactETHForTokensCall {
+        amountOutMin: U256::ZERO,
+        path: buy_path,
+        to: test_wallet,
+        deadline,
     };
 
-    debug!(
-        "Pool reserves: WETH={}, Token={}",
-        weth_reserve, token_reserve
-    );
+    let buy_tx = TransactionRequest::default()
+        .from(test_wallet)
+        .to(router)
+        .input(buy_call.abi_encode().into())
+        .value(buy_amount);
 
-    // If no liquidity, can't trade
-    if weth_reserve == 0 || token_reserve == 0 {
-        return Ok(SimulationResult {
-            sell_simulation_passed: false,
-            estimated_buy_tax: 100.0,
-            estimated_sell_tax: 100.0,
-            revert_reason: Some("No liquidity in pool".into()),
-        });
-    }
+    let buy_result = provider.call(buy_tx).await;
 
-    // Step 2: Simulate buy (small amount — 0.001 ETH equivalent)
-    let buy_amount = U256::from(1_000_000_000_000_000u64); // 0.001 ETH
-
-    let buy_path = vec![weth, token];
-    let expected_tokens_out =
-        simulate_get_amounts_out(provider, router, buy_amount, &buy_path).await;
-
-    let expected_tokens = match expected_tokens_out {
-        Ok(amounts) => {
-            if amounts.len() < 2 || amounts[1] == U256::ZERO {
-                return Ok(SimulationResult {
-                    sell_simulation_passed: false,
-                    estimated_buy_tax: 100.0,
-                    estimated_sell_tax: 100.0,
-                    revert_reason: Some("Buy simulation returned zero".into()),
-                });
+    let tokens_received = match buy_result {
+        Ok(data) => {
+            // Decode amounts[] returned by swapExactETHForTokens
+            match IUniswapV2Router::swapExactETHForTokensCall::abi_decode_returns(&data) {
+                Ok(amounts) if amounts.len() >= 2 => {
+                    let received = amounts[amounts.len() - 1];
+                    if received == U256::ZERO {
+                        return Ok(SimulationResult {
+                            sell_simulation_passed: false,
+                            estimated_buy_tax: 100.0,
+                            estimated_sell_tax: 100.0,
+                            revert_reason: Some("Buy returned zero tokens".into()),
+                        });
+                    }
+                    received
+                }
+                _ => {
+                    return Ok(SimulationResult {
+                        sell_simulation_passed: false,
+                        estimated_buy_tax: 100.0,
+                        estimated_sell_tax: 100.0,
+                        revert_reason: Some("Failed to decode buy result".into()),
+                    });
+                }
             }
-            amounts[1]
         }
         Err(e) => {
             return Ok(SimulationResult {
                 sell_simulation_passed: false,
                 estimated_buy_tax: 100.0,
                 estimated_sell_tax: 100.0,
-                revert_reason: Some(format!("Buy simulation failed: {e}")),
+                revert_reason: Some(format!("Buy reverted: {e}")),
             });
         }
     };
 
-    debug!("Expected tokens from buy: {expected_tokens}");
+    debug!("Buy simulation: {buy_amount} ETH -> {tokens_received} tokens");
 
-    // Step 3: Calculate buy tax by comparing router output to AMM formula
-    let theoretical_tokens =
-        calculate_amm_output(buy_amount, weth_reserve, token_reserve);
-    let buy_tax = if theoretical_tokens > U256::ZERO {
-        let actual = u256_to_f64(expected_tokens);
-        let theoretical = u256_to_f64(theoretical_tokens);
-        ((theoretical - actual) / theoretical * 100.0).max(0.0)
+    // Step 2: Check actual token balance after buy
+    // This catches tokens that report receiving X but actually credit less (stealth tax)
+    let bal_call = IERC20::balanceOfCall { account: test_wallet };
+    let bal_tx = TransactionRequest::default()
+        .to(token)
+        .input(bal_call.abi_encode().into());
+
+    let actual_balance = match provider.call(bal_tx).await {
+        Ok(data) => {
+            IERC20::balanceOfCall::abi_decode_returns(&data).unwrap_or(U256::ZERO)
+        }
+        Err(_) => tokens_received, // fallback to reported amount
+    };
+
+    // Buy tax = difference between what swap reported and actual balance
+    let buy_tax = if tokens_received > U256::ZERO {
+        let reported = u256_to_f64(tokens_received);
+        let actual = u256_to_f64(actual_balance);
+        ((reported - actual) / reported * 100.0).max(0.0)
     } else {
         0.0
     };
 
-    // Step 4: Simulate sell (sell back the tokens we'd receive)
-    let sell_path = vec![token, weth];
-    let expected_eth_back =
-        simulate_get_amounts_out(provider, router, expected_tokens, &sell_path)
-            .await;
+    // Step 3: Simulate approve (catches approve-blocking honeypots)
+    let approve_call = IERC20Approve::approveCall {
+        spender: router,
+        amount: max_uint,
+    };
 
-    let (sell_passed, sell_tax) = match expected_eth_back {
-        Ok(amounts) => {
-            if amounts.len() < 2 || amounts[1] == U256::ZERO {
-                (false, 100.0)
-            } else {
-                let eth_back = amounts[1];
-                // Calculate sell tax: compare what router returns to AMM formula
-                // After a buy, reserves have shifted — recalculate
-                let new_weth_reserve = weth_reserve + buy_amount;
-                let new_token_reserve = token_reserve - expected_tokens;
-                let theoretical_eth_back =
-                    calculate_amm_output(expected_tokens, new_token_reserve, new_weth_reserve);
-                let sell_tax = if theoretical_eth_back > U256::ZERO {
-                    let actual = u256_to_f64(eth_back);
-                    let theoretical = u256_to_f64(theoretical_eth_back);
-                    ((theoretical - actual) / theoretical * 100.0).max(0.0)
-                } else {
-                    0.0
-                };
-                (true, sell_tax)
-            }
-        }
+    let approve_tx = TransactionRequest::default()
+        .from(test_wallet)
+        .to(token)
+        .input(approve_call.abi_encode().into());
+
+    if let Err(e) = provider.call(approve_tx).await {
+        return Ok(SimulationResult {
+            sell_simulation_passed: false,
+            estimated_buy_tax: buy_tax,
+            estimated_sell_tax: 100.0,
+            revert_reason: Some(format!("Approve reverted (honeypot): {e}")),
+        });
+    }
+
+    // Step 4: Simulate REAL sell via swapExactTokensForETHSupportingFeeOnTransferTokens
+    // Uses the fee-on-transfer variant which handles taxed tokens correctly
+    let sell_path = vec![token, weth];
+    let sell_call = IUniswapV2Router::swapExactTokensForETHSupportingFeeOnTransferTokensCall {
+        amountIn: actual_balance,
+        amountOutMin: U256::ZERO,
+        path: sell_path,
+        to: test_wallet,
+        deadline,
+    };
+
+    let sell_tx = TransactionRequest::default()
+        .from(test_wallet)
+        .to(router)
+        .input(sell_call.abi_encode().into());
+
+    let sell_passed = match provider.call(sell_tx).await {
+        Ok(_) => true, // This function returns void — success means sell worked
         Err(e) => {
-            warn!("Sell simulation failed for {token}: {e}");
-            (false, 100.0)
+            warn!("Sell simulation reverted for {token}: {e}");
+            return Ok(SimulationResult {
+                sell_simulation_passed: false,
+                estimated_buy_tax: buy_tax,
+                estimated_sell_tax: 100.0,
+                revert_reason: Some(format!("Sell reverted (honeypot): {e}")),
+            });
+        }
+    };
+
+    // Estimate sell tax from round-trip: ETH in vs ETH out
+    // For the fee-on-transfer variant, we can't easily get ETH back from the return value
+    // Use getAmountsOut as a reference for the expected output, and compare
+    let sell_tax = {
+        let amounts_out = simulate_get_amounts_out(provider, router, actual_balance, &[token, weth]).await;
+        match amounts_out {
+            Ok(amounts) if amounts.len() >= 2 && amounts[1] > U256::ZERO => {
+                let eth_back = u256_to_f64(amounts[1]);
+                let eth_in = u256_to_f64(buy_amount);
+                // Round-trip loss minus ~0.6% AMM fees
+                let total_loss = ((eth_in - eth_back) / eth_in * 100.0).max(0.0);
+                (total_loss - buy_tax - 0.6).max(0.0)
+            }
+            _ => 0.0,
         }
     };
 

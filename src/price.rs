@@ -7,7 +7,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::db::Database;
 use crate::simulator;
-use crate::types::PriceCheckType;
+use crate::types::{Dex, PriceCheckType};
 
 /// A scheduled price check
 #[derive(Debug, Clone)]
@@ -15,6 +15,7 @@ struct ScheduledCheck {
     token_address: Address,
     pool_address: Address,
     weth: Address,
+    dex: Dex,
     check_type: PriceCheckType,
     check_at_unix: i64,
 }
@@ -23,7 +24,7 @@ struct ScheduledCheck {
 pub async fn run_price_tracker<P: Provider + Clone + 'static>(
     provider: P,
     db: Arc<Database>,
-    mut rx: mpsc::Receiver<(Address, Address, Address)>, // (token, pool, weth)
+    mut rx: mpsc::Receiver<(Address, Address, Address, Dex)>, // (token, pool, weth, dex)
 ) {
     let mut scheduled: Vec<ScheduledCheck> = Vec::new();
 
@@ -31,7 +32,7 @@ pub async fn run_price_tracker<P: Provider + Clone + 'static>(
 
     loop {
         // Check for new tokens to track (non-blocking)
-        while let Ok((token, pool, weth)) = rx.try_recv() {
+        while let Ok((token, pool, weth, dex)) = rx.try_recv() {
             let now = Utc::now().timestamp();
             let token_str = format!("{token:?}");
 
@@ -48,6 +49,7 @@ pub async fn run_price_tracker<P: Provider + Clone + 'static>(
                     token_address: token,
                     pool_address: pool,
                     weth,
+                    dex,
                     check_type,
                     check_at_unix: now + delay_secs,
                 });
@@ -89,13 +91,16 @@ async fn execute_price_check<P: Provider>(
     let token_str = format!("{:?}", check.token_address);
     let check_name = check.check_type.column_name();
 
-    // Check price
-    match simulator::get_token_price_eth(
-        provider,
-        check.pool_address,
-        check.weth,
-    )
-    .await
+    // Check price — use correct function for DEX type
+    let price_result = match check.dex {
+        Dex::UniswapV3 => {
+            simulator::get_v3_token_price_eth(provider, check.pool_address, check.weth).await
+        }
+        _ => {
+            simulator::get_token_price_eth(provider, check.pool_address, check.weth).await
+        }
+    };
+    match price_result
     {
         Ok(price) => {
             if let Err(e) =
@@ -125,12 +130,15 @@ async fn execute_price_check<P: Provider>(
     }
 
     // Check liquidity at the same checkpoint
-    match simulator::get_pool_liquidity_eth(
-        provider,
-        check.pool_address,
-        check.weth,
-    )
-    .await
+    let liq_result = match check.dex {
+        Dex::UniswapV3 => {
+            simulator::get_v3_pool_liquidity_eth(provider, check.pool_address, check.weth).await
+        }
+        _ => {
+            simulator::get_pool_liquidity_eth(provider, check.pool_address, check.weth).await
+        }
+    };
+    match liq_result
     {
         Ok(liq) => {
             info!(
