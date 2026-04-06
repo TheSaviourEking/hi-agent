@@ -61,8 +61,14 @@ async fn main() -> Result<()> {
     let db_path = PathBuf::from("hi-agent.db");
     let db = Arc::new(Database::open(&db_path)?);
 
-    // Initialize Telegram alerts
+    // Initialize Telegram alerts + command listener
     let tg = Arc::new(telegram::Telegram::from_env());
+    {
+        let tg_listener = tg.clone();
+        tokio::spawn(async move {
+            tg_listener.run_command_listener().await;
+        });
+    }
 
     // Create HTTP provider for eth_call simulations
     // (WebSocket is created inside the listener reconnection loop)
@@ -169,14 +175,20 @@ async fn main() -> Result<()> {
             match stats_db.get_stats() {
                 Ok(stats) => {
                     info!("Stats: {stats}");
-                    stats_tg
-                        .alert_stats(
-                            stats.total_tokens,
-                            stats.would_have_bought,
-                            stats.honeypots_detected,
-                            stats.avg_hypothetical_pnl,
-                        )
-                        .await;
+                    let pnl_str = stats.avg_hypothetical_pnl
+                        .map(|p| format!("{p:+.1}%"))
+                        .unwrap_or_else(|| "N/A".into());
+                    let stats_msg = format!(
+                        "<b>Stats</b>\n\
+                         Tokens: {} | Buy: {} | Honeypots: {}\n\
+                         Avg P&L: {pnl_str}",
+                        stats.total_tokens,
+                        stats.would_have_bought,
+                        stats.honeypots_detected,
+                    );
+                    // Update cached stats for /status command
+                    *stats_tg.last_stats.write() = stats_msg.clone();
+                    stats_tg.send_stats(&stats_msg).await;
                 }
                 Err(e) => error!("Failed to get stats: {e}"),
             }
@@ -293,10 +305,10 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
         info!("Pool liquidity: {liquidity_eth:.4} ETH");
         let _ = db.update_liquidity(&token_str, liquidity_eth);
 
-        if liquidity_eth < config.min_liquidity_eth {
+        if liquidity_eth < tg.get_min_liquidity() {
             warn!(
                 "REJECTED {token_str}: liquidity {liquidity_eth:.4} ETH < {:.4} ETH minimum",
-                config.min_liquidity_eth
+                tg.get_min_liquidity()
             );
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
             continue;
@@ -356,13 +368,17 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
         };
 
-        // Step 4: Basic checks passed — this is a CANDIDATE
-        // Don't label WOULD BUY yet. Wait for swap analysis (2 min).
-        let passes_basic = bytecode_analysis.safety_score >= config.safety_score_threshold
+        // Step 4: Basic checks — read live thresholds (may be changed via Telegram)
+        let live_threshold = tg.get_safety_threshold();
+        let live_min_liq = tg.get_min_liquidity();
+        let live_max_buy_tax = tg.get_max_buy_tax();
+        let live_max_sell_tax = tg.get_max_sell_tax();
+
+        let passes_basic = bytecode_analysis.safety_score >= live_threshold
             && simulation.sell_simulation_passed
-            && simulation.estimated_buy_tax <= config.max_buy_tax_pct
-            && simulation.estimated_sell_tax <= config.max_sell_tax_pct
-            && liquidity_eth >= config.min_liquidity_eth;
+            && simulation.estimated_buy_tax <= live_max_buy_tax
+            && simulation.estimated_sell_tax <= live_max_sell_tax
+            && liquidity_eth >= live_min_liq;
 
         if !passes_basic {
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
@@ -375,7 +391,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             );
 
             // Notify that we found a candidate (swap verdict follows in 2 min)
-            tg.send(&format!(
+            tg.send_candidate(&format!(
                 "CANDIDATE on {}\n\
                  Token: <code>{token_str}</code>\n\
                  Score: {}/100 | Liq: {liquidity_eth:.2} ETH\n\
@@ -432,7 +448,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
 
                     info!("WOULD BUY {swap_token_str} (manipulation={}, swaps={})", sa.manipulation_score, sa.total_swaps);
 
-                    swap_tg.send(&format!(
+                    swap_tg.send_verdict(&format!(
                         "<b>WOULD BUY</b> on {swap_dex}\n\
                          Token: <code>{swap_token_str}</code>\n\
                          Score: {swap_score}/100 | Liq: {swap_liq:.2} ETH\n\
@@ -453,7 +469,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                         sa.manipulation_score, sa.buys, sa.sells, sa.unique_wallets,
                     );
 
-                    swap_tg.send(&format!(
+                    swap_tg.send_verdict(&format!(
                         "REJECTED (manipulation)\n\
                          Token: <code>{swap_token_str}</code>\n\
                          Buys: {} | Sells: {} | Wallets: {}\n\
