@@ -1,8 +1,8 @@
-use alloy::primitives::{Address, Uint, U256};
+use alloy::primitives::{Address, Uint, U256, B256, keccak256, map::HashMap};
 use alloy::providers::Provider;
+use alloy::rpc::types::{state::{AccountOverride, StateOverride}, TransactionRequest};
 use alloy::sol;
 use alloy::sol_types::SolCall;
-use alloy::rpc::types::TransactionRequest;
 use eyre::{Result, WrapErr};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -210,7 +210,7 @@ async fn simulate_trade_inner<P: Provider>(
     }
 
     // Step 4: Simulate REAL sell via swapExactTokensForETHSupportingFeeOnTransferTokens
-    // Uses the fee-on-transfer variant which handles taxed tokens correctly
+    // Uses state overrides to give the test wallet token balance + router approval
     let sell_path = vec![token, weth];
     let sell_call = IUniswapV2Router::swapExactTokensForETHSupportingFeeOnTransferTokensCall {
         amountIn: actual_balance,
@@ -225,8 +225,11 @@ async fn simulate_trade_inner<P: Provider>(
         .to(router)
         .input(sell_call.abi_encode().into());
 
-    let sell_passed = match provider.call(sell_tx).await {
-        Ok(_) => true, // This function returns void — success means sell worked
+    // Build state overrides: set token balance and approval for test_wallet
+    let token_overrides = build_erc20_overrides(token, test_wallet, router, actual_balance);
+
+    let sell_passed = match provider.call(sell_tx).overrides(token_overrides).await {
+        Ok(_) => true,
         Err(e) => {
             warn!("Sell simulation reverted for {token}: {e}");
             return Ok(SimulationResult {
@@ -238,16 +241,13 @@ async fn simulate_trade_inner<P: Provider>(
         }
     };
 
-    // Estimate sell tax from round-trip: ETH in vs ETH out
-    // For the fee-on-transfer variant, we can't easily get ETH back from the return value
-    // Use getAmountsOut as a reference for the expected output, and compare
+    // Estimate sell tax from round-trip
     let sell_tax = {
         let amounts_out = simulate_get_amounts_out(provider, router, actual_balance, &[token, weth]).await;
         match amounts_out {
             Ok(amounts) if amounts.len() >= 2 && amounts[1] > U256::ZERO => {
                 let eth_back = u256_to_f64(amounts[1]);
                 let eth_in = u256_to_f64(buy_amount);
-                // Round-trip loss minus ~0.6% AMM fees
                 let total_loss = ((eth_in - eth_back) / eth_in * 100.0).max(0.0);
                 (total_loss - buy_tax - 0.6).max(0.0)
             }
@@ -354,6 +354,68 @@ fn calculate_amm_output(
     }
 
     numerator / denominator
+}
+
+/// Build state overrides to give `wallet` a token balance and router approval.
+/// Tries common ERC20 storage layouts (slots 0-5 for balanceOf, slots 1-6 for allowance).
+/// This is a brute-force approach — we override multiple possible slots so at least one works.
+fn build_erc20_overrides(
+    token: Address,
+    wallet: Address,
+    router: Address,
+    amount: U256,
+) -> StateOverride {
+    // We don't know which storage slot the token uses for balanceOf/allowance.
+    // Standard Solidity layout: balanceOf at slot N, allowance at slot N+1.
+    // Common slots: OpenZeppelin uses 0 (balanceOf) and 1 (allowance),
+    // but some tokens use 2/3, 3/4, etc.
+    //
+    // We override ALL common slots — extra overrides are harmless.
+    // Storage key for mapping(address => uint256) at slot S:
+    //   keccak256(abi.encode(address, S))
+    // Storage key for mapping(address => mapping(address => uint256)) at slot S:
+    //   keccak256(abi.encode(spender, keccak256(abi.encode(owner, S))))
+
+    let mut state_diff: Vec<(B256, B256)> = Vec::new();
+    let amount_b256 = B256::from(amount.to_be_bytes::<32>());
+
+    // Override balanceOf[wallet] at slots 0-5
+    for slot in 0u64..=5 {
+        let key = balance_slot(wallet, slot);
+        state_diff.push((key, amount_b256));
+    }
+
+    // Override allowance[wallet][router] at slots 1-6
+    for slot in 1u64..=6 {
+        let key = allowance_slot(wallet, router, slot);
+        state_diff.push((key, B256::from(U256::MAX.to_be_bytes::<32>())));
+    }
+
+    let mut account = AccountOverride::default();
+    account.set_state_diff(state_diff);
+
+    let mut overrides = StateOverride::default();
+    overrides.insert(token, account);
+    overrides
+}
+
+/// Compute storage slot for balanceOf[addr] at mapping slot `slot`
+fn balance_slot(addr: Address, slot: u64) -> B256 {
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(addr.as_slice()); // left-pad address to 32 bytes
+    buf[56..64].copy_from_slice(&slot.to_be_bytes()); // slot as uint256 (last 8 bytes)
+    keccak256(buf)
+}
+
+/// Compute storage slot for allowance[owner][spender] at mapping slot `slot`
+fn allowance_slot(owner: Address, spender: Address, slot: u64) -> B256 {
+    // First: keccak256(abi.encode(owner, slot)) — the inner mapping key
+    let inner = balance_slot(owner, slot);
+    // Then: keccak256(abi.encode(spender, inner_key))
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(spender.as_slice());
+    buf[32..64].copy_from_slice(inner.as_slice());
+    keccak256(buf)
 }
 
 /// Safely convert U256 to f64 (lossy but won't panic on overflow)
