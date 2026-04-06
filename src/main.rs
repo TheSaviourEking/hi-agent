@@ -139,7 +139,7 @@ async fn main() -> Result<()> {
 
         info!("Starting backfill: last {hours}h ({from_block}..{block})");
         match listener::backfill_pools(
-            http_provider.clone(),
+            &logs_chain,
             &dex_addrs,
             pool_tx.clone(),
             from_block,
@@ -216,27 +216,34 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Main processing loop
+    // Main processing loop (runs until CTRL+C)
     info!("Observer running — waiting for new pools...");
-    process_pools(
-        pool_rx,
-        &http_provider,
-        logs_chain,
-        db,
-        &config,
-        weth,
-        price_tx,
-        tg,
-    )
-    .await;
+    tokio::select! {
+        _ = process_pools(
+            pool_rx,
+            http_provider,
+            logs_chain,
+            db,
+            &config,
+            weth,
+            price_tx,
+            tg,
+        ) => {
+            warn!("Processing loop ended unexpectedly");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("Shutting down gracefully...");
+        }
+    }
 
     Ok(())
 }
 
-/// Process each new pool: analyze bytecode, simulate trades, log results
-async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
+/// Process each new pool: analyze bytecode, simulate trades, log results.
+/// Each token is processed concurrently (up to 10 at once) to avoid head-of-line blocking.
+async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<NewPool>,
-    provider: &P,
+    provider: P,
     logs_chain: Arc<rpc::RpcChain>,
     db: Arc<Database>,
     config: &Config,
@@ -249,7 +256,8 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
     )>,
     tg: Arc<telegram::Telegram>,
 ) {
-    let dex_addresses = config.dex_addresses();
+    let dex_addresses = Arc::new(config.dex_addresses());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
 
     while let Some(pool) = rx.recv().await {
         // Skip pairs that don't involve WETH
@@ -263,6 +271,18 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 continue;
             }
         };
+        // Spawn concurrent processing — limited by semaphore
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let provider = provider.clone();
+        let db = db.clone();
+        let tg = tg.clone();
+        let logs_chain = logs_chain.clone();
+        let dex_addresses = dex_addresses.clone();
+        let price_tx = price_tx.clone();
+
+        tokio::spawn(async move {
+        let _permit = permit; // held until task completes
+        let provider = &provider; // rebind as reference for inner function calls
         let token_str = format!("{token:?}");
         let pool_str = format!("{:?}", pool.pool_address);
 
@@ -277,7 +297,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             &pool.discovered_at.to_rfc3339(),
         ) {
             error!("DB insert failed for {token_str}: {e}");
-            continue;
+            return;
         }
 
         // Step 1: Bytecode analysis (fast, <5ms)
@@ -302,7 +322,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
             Err(e) => {
                 warn!("Bytecode analysis failed for {token_str}: {e}");
-                continue;
+                return;
             }
         };
 
@@ -313,7 +333,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 bytecode_analysis.safety_score
             );
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
-            continue;
+            return;
         }
 
         // Step 2: Get pool liquidity (retry after delay if zero)
@@ -333,7 +353,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 tg.get_min_liquidity()
             );
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
-            continue;
+            return;
         }
 
         // Step 3: Simulate buy/sell
@@ -386,18 +406,24 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
             Err(e) => {
                 warn!("Simulation failed for {token_str}: {e}");
-                continue;
+                return;
             }
         };
 
-        // Step 3b: Check LP lock status
-        let (lp_locked, deployer_lp_pct) = simulator::check_lp_lock(
-            provider,
-            pool.pool_address,
-            None, // TODO: get deployer from contract creator
-        )
-        .await
-        .unwrap_or((false, 100.0));
+        // Step 3b: Check LP lock status (V2/Aerodrome only — V3 uses NFT positions)
+        let (lp_locked, deployer_lp_pct) = if is_v3 {
+            // V3 LP is NFT-based — can't check with ERC20 balanceOf
+            // Report as unknown (not locked, 0% unlocked = no data)
+            (false, 0.0)
+        } else {
+            simulator::check_lp_lock(
+                provider,
+                pool.pool_address,
+                None,
+            )
+            .await
+            .unwrap_or((false, 100.0))
+        };
 
         info!(
             "LP lock: locked={lp_locked}, unlocked={deployer_lp_pct:.0}%"
@@ -540,6 +566,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                 .send((token, pool.pool_address, weth, pool.dex))
                 .await;
         }
+        }); // end tokio::spawn
     }
 }
 

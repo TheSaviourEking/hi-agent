@@ -554,17 +554,22 @@ fn cmd_export_csv(conn: &Connection) -> Result<()> {
                 initial_liquidity_eth, sell_simulation_passed,
                 estimated_buy_tax, estimated_sell_tax,
                 price_at_discovery, price_at_5m, price_at_30m, price_at_1h, price_at_24h,
-                peak_price, peak_time, liquidity_removed,
+                peak_price, peak_time,
+                liquidity_at_5m, liquidity_at_30m, liquidity_at_1h, liquidity_at_24h,
+                swap_total, swap_buys, swap_sells, swap_buy_pct,
+                swap_unique_wallets, swap_sell_vol_pct, swap_repeat_buyers, swap_manipulation_score,
+                lp_locked, deployer_lp_pct,
+                liquidity_removed, liquidity_removed_at,
                 safety_score, would_have_bought, hypothetical_pnl
          FROM tokens ORDER BY discovered_at"
     )?;
 
-    // Header
-    println!("token_address,pool_address,dex,block_number,discovered_at,bytecode_size,has_proxy,dangerous_selectors,ownership_renounced,initial_liquidity_eth,sell_simulation_passed,estimated_buy_tax,estimated_sell_tax,price_at_discovery,price_at_5m,price_at_30m,price_at_1h,price_at_24h,peak_price,peak_time,liquidity_removed,safety_score,would_have_bought,hypothetical_pnl");
+    println!("token_address,pool_address,dex,block_number,discovered_at,bytecode_size,has_proxy,dangerous_selectors,ownership_renounced,initial_liquidity_eth,sell_simulation_passed,estimated_buy_tax,estimated_sell_tax,price_at_discovery,price_at_5m,price_at_30m,price_at_1h,price_at_24h,peak_price,peak_time,liquidity_at_5m,liquidity_at_30m,liquidity_at_1h,liquidity_at_24h,swap_total,swap_buys,swap_sells,swap_buy_pct,swap_unique_wallets,swap_sell_vol_pct,swap_repeat_buyers,swap_manipulation_score,lp_locked,deployer_lp_pct,liquidity_removed,liquidity_removed_at,safety_score,would_have_bought,hypothetical_pnl");
 
+    let col_count = 39;
     let rows = stmt.query_map([], |row| {
         let mut cols = Vec::new();
-        for i in 0..24 {
+        for i in 0..col_count {
             let val: rusqlite::Result<String> = row.get(i);
             cols.push(val.unwrap_or_default());
         }

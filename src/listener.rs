@@ -119,10 +119,9 @@ pub async fn listen_for_new_pools<P: Provider + Clone + 'static>(
 }
 
 /// Backfill historical pool creation events from `from_block` to `to_block`.
-/// Uses HTTP provider (eth_getLogs) and sends results through the same channel.
-/// Processes in chunks to stay within RPC limits.
-pub async fn backfill_pools<P: Provider + Clone>(
-    provider: P,
+/// Uses the RPC chain with adaptive chunk sizes — starts large, shrinks on error.
+pub async fn backfill_pools(
+    rpc: &crate::rpc::RpcChain,
     dex_addresses: &DexAddresses,
     tx: tokio::sync::mpsc::Sender<NewPool>,
     from_block: u64,
@@ -135,11 +134,9 @@ pub async fn backfill_pools<P: Provider + Clone>(
         IAerodromeFactory::PoolCreated::SIGNATURE_HASH,
     ];
 
-    // Process in chunks of 2000 blocks (Alchemy free tier limit ~10k, but be safe)
-    // Alchemy free tier: max 10 blocks per eth_getLogs request
-    const CHUNK_SIZE: u64 = 10;
     let mut total_found = 0u64;
     let mut current = from_block;
+    let mut chunk_size: u64 = 2000; // Start large — RPC chain will try best provider first
 
     info!(
         "Backfilling blocks {from_block}..{to_block} ({} blocks)",
@@ -147,7 +144,7 @@ pub async fn backfill_pools<P: Provider + Clone>(
     );
 
     while current <= to_block {
-        let chunk_end = (current + CHUNK_SIZE - 1).min(to_block);
+        let chunk_end = (current + chunk_size - 1).min(to_block);
 
         let filter = Filter::new()
             .address(factories.clone())
@@ -155,45 +152,43 @@ pub async fn backfill_pools<P: Provider + Clone>(
             .from_block(current)
             .to_block(chunk_end);
 
-        let logs = match provider.get_logs(&filter).await {
-            Ok(logs) => logs,
-            Err(e) => {
-                warn!("Backfill chunk {current}..{chunk_end} failed: {e}, retrying...");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                // Retry once
-                provider
-                    .get_logs(&filter)
-                    .await
-                    .wrap_err_with(|| format!("Backfill retry failed for {current}..{chunk_end}"))?
-            }
-        };
-
-        for log in &logs {
-            let pool = decode_log(log, dex_addresses);
-            match pool {
-                Ok(new_pool) => {
-                    if let Err(e) = tx.send(new_pool).await {
-                        error!("Failed to send backfilled pool: {e}");
+        match rpc.get_logs(&filter).await {
+            Ok(logs) => {
+                for log in &logs {
+                    if let Ok(new_pool) = decode_log(log, dex_addresses) {
+                        let _ = tx.send(new_pool).await;
+                        total_found += 1;
                     }
-                    total_found += 1;
                 }
-                Err(_) => {
-                    // Skip undecodable logs silently during backfill
+
+                if !logs.is_empty() {
+                    debug!(
+                        "Backfill {current}..{chunk_end}: found {} pools",
+                        logs.len()
+                    );
+                }
+
+                current = chunk_end + 1;
+
+                // Success — try growing chunk size back up
+                if chunk_size < 2000 {
+                    chunk_size = (chunk_size * 2).min(2000);
+                }
+            }
+            Err(e) => {
+                if chunk_size > 10 {
+                    // Shrink chunk and retry (provider may have block range limit)
+                    chunk_size = (chunk_size / 4).max(10);
+                    debug!("Backfill chunk failed, shrinking to {chunk_size} blocks: {e}");
+                } else {
+                    // Already at minimum — skip this chunk
+                    warn!("Backfill chunk {current}..{chunk_end} failed at min chunk size, skipping: {e}");
+                    current = chunk_end + 1;
                 }
             }
         }
 
-        if !logs.is_empty() {
-            debug!(
-                "Backfill {current}..{chunk_end}: found {} pools",
-                logs.len()
-            );
-        }
-
-        current = chunk_end + 1;
-
-        // Small delay to avoid RPC rate limiting
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     info!("Backfill complete: found {total_found} pools in {} blocks", to_block - from_block);
