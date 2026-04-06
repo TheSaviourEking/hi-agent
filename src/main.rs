@@ -4,6 +4,7 @@ mod db;
 mod listener;
 mod price;
 mod simulator;
+mod swaps;
 mod telegram;
 mod types;
 
@@ -329,12 +330,39 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
         };
 
-        // Step 4: Make trade decision
+        // Step 4: Analyze swap activity for manipulation signals
+        let weth_is_token0 = pool.token0 == weth;
+        let swap_analysis = swaps::analyze_swaps(
+            provider,
+            pool.pool_address,
+            weth,
+            weth_is_token0,
+            pool.block_number,
+        )
+        .await
+        .unwrap_or_default();
+
+        if swap_analysis.total_swaps > 0 {
+            info!(
+                "Swaps: {}/{} buy/sell, {} wallets, sell_vol={:.1}%, manipulation={}",
+                swap_analysis.buys,
+                swap_analysis.sells,
+                swap_analysis.unique_wallets,
+                swap_analysis.sell_volume_pct,
+                swap_analysis.manipulation_score,
+            );
+        }
+
+        let _ = db.update_swap_analysis(&token_str, &swap_analysis);
+
+        // Step 5: Make trade decision
+        let manipulation_ok = swap_analysis.manipulation_score < 60;
         let would_buy = bytecode_analysis.safety_score >= config.safety_score_threshold
             && simulation.sell_simulation_passed
             && simulation.estimated_buy_tax <= config.max_buy_tax_pct
             && simulation.estimated_sell_tax <= config.max_sell_tax_pct
-            && liquidity_eth >= config.min_liquidity_eth;
+            && liquidity_eth >= config.min_liquidity_eth
+            && manipulation_ok;
 
         let _ = db.update_trade_decision(
             &token_str,
@@ -342,12 +370,24 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             bytecode_analysis.safety_score,
         );
 
+        if !manipulation_ok {
+            warn!(
+                "REJECTED {token_str}: manipulation score {} (buys={}, sells={}, wallets={}, sell_vol={:.0}%)",
+                swap_analysis.manipulation_score,
+                swap_analysis.buys,
+                swap_analysis.sells,
+                swap_analysis.unique_wallets,
+                swap_analysis.sell_volume_pct,
+            );
+        }
+
         if would_buy {
             info!(
-                "WOULD BUY {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%)",
+                "WOULD BUY {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%, manip={})",
                 bytecode_analysis.safety_score,
                 simulation.estimated_buy_tax,
-                simulation.estimated_sell_tax
+                simulation.estimated_sell_tax,
+                swap_analysis.manipulation_score,
             );
 
             tg.alert_would_buy(

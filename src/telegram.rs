@@ -75,7 +75,6 @@ impl Telegram {
         buy_tax: f64,
         sell_tax: f64,
     ) {
-        let short_addr = &token[..10];
         let msg = format!(
             "<b>WOULD BUY</b> on {dex}\n\
              Token: <code>{token}</code>\n\

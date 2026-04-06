@@ -81,6 +81,16 @@ impl Database {
                 liquidity_at_1h REAL,
                 liquidity_at_24h REAL,
 
+                -- swap analysis (at discovery)
+                swap_total INTEGER,
+                swap_buys INTEGER,
+                swap_sells INTEGER,
+                swap_buy_pct REAL,
+                swap_unique_wallets INTEGER,
+                swap_sell_vol_pct REAL,
+                swap_repeat_buyers INTEGER,
+                swap_manipulation_score INTEGER,
+
                 -- rug detection
                 liquidity_removed INTEGER DEFAULT 0,
                 liquidity_removed_at TEXT,
@@ -168,6 +178,39 @@ impl Database {
                 sim.sell_simulation_passed as i32,
                 sim.estimated_buy_tax,
                 sim.estimated_sell_tax,
+                token_address,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Update swap analysis results
+    pub fn update_swap_analysis(
+        &self,
+        token_address: &str,
+        swap: &crate::swaps::SwapAnalysis,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tokens SET
+                swap_total = ?1,
+                swap_buys = ?2,
+                swap_sells = ?3,
+                swap_buy_pct = ?4,
+                swap_unique_wallets = ?5,
+                swap_sell_vol_pct = ?6,
+                swap_repeat_buyers = ?7,
+                swap_manipulation_score = ?8
+             WHERE token_address = ?9",
+            params![
+                swap.total_swaps as i32,
+                swap.buys as i32,
+                swap.sells as i32,
+                swap.buy_pct,
+                swap.unique_wallets as i32,
+                swap.sell_volume_pct,
+                swap.repeat_buyers as i32,
+                swap.manipulation_score as i32,
                 token_address,
             ],
         )?;
