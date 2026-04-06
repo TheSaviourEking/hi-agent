@@ -68,6 +68,12 @@ async fn main() -> Result<()> {
     let http_provider = ProviderBuilder::new()
         .connect_http(config.rpc_http_url.parse()?);
 
+    // Secondary provider for log queries (Ankr — no block limit on getLogs)
+    let logs_provider = Arc::new(
+        ProviderBuilder::new().connect_http(config.rpc_logs_url.parse()?),
+    );
+    info!("Logs RPC: {}", config.rpc_logs_url);
+
     // Verify connection
     let chain_id = http_provider.get_chain_id().await?;
     let block = http_provider.get_block_number().await?;
@@ -164,6 +170,7 @@ async fn main() -> Result<()> {
     process_pools(
         pool_rx,
         &http_provider,
+        logs_provider,
         db,
         &config,
         weth,
@@ -176,9 +183,10 @@ async fn main() -> Result<()> {
 }
 
 /// Process each new pool: analyze bytecode, simulate trades, log results
-async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
+async fn process_pools<P: alloy::providers::Provider + Clone + 'static, L: alloy::providers::Provider + Clone + Send + Sync + 'static>(
     mut rx: mpsc::Receiver<NewPool>,
     provider: &P,
+    logs_provider: Arc<L>,
     db: Arc<Database>,
     config: &Config,
     weth: alloy::primitives::Address,
@@ -330,39 +338,12 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             }
         };
 
-        // Step 4: Analyze swap activity for manipulation signals
-        let weth_is_token0 = pool.token0 == weth;
-        let swap_analysis = swaps::analyze_swaps(
-            provider,
-            pool.pool_address,
-            weth,
-            weth_is_token0,
-            pool.block_number,
-        )
-        .await
-        .unwrap_or_default();
-
-        if swap_analysis.total_swaps > 0 {
-            info!(
-                "Swaps: {}/{} buy/sell, {} wallets, sell_vol={:.1}%, manipulation={}",
-                swap_analysis.buys,
-                swap_analysis.sells,
-                swap_analysis.unique_wallets,
-                swap_analysis.sell_volume_pct,
-                swap_analysis.manipulation_score,
-            );
-        }
-
-        let _ = db.update_swap_analysis(&token_str, &swap_analysis);
-
-        // Step 5: Make trade decision
-        let manipulation_ok = swap_analysis.manipulation_score < 60;
+        // Step 4: Make trade decision (bytecode + liquidity + simulation)
         let would_buy = bytecode_analysis.safety_score >= config.safety_score_threshold
             && simulation.sell_simulation_passed
             && simulation.estimated_buy_tax <= config.max_buy_tax_pct
             && simulation.estimated_sell_tax <= config.max_sell_tax_pct
-            && liquidity_eth >= config.min_liquidity_eth
-            && manipulation_ok;
+            && liquidity_eth >= config.min_liquidity_eth;
 
         let _ = db.update_trade_decision(
             &token_str,
@@ -370,25 +351,91 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             bytecode_analysis.safety_score,
         );
 
-        if !manipulation_ok {
-            warn!(
-                "REJECTED {token_str}: manipulation score {} (buys={}, sells={}, wallets={}, sell_vol={:.0}%)",
-                swap_analysis.manipulation_score,
-                swap_analysis.buys,
-                swap_analysis.sells,
-                swap_analysis.unique_wallets,
-                swap_analysis.sell_volume_pct,
-            );
-        }
-
         if would_buy {
             info!(
-                "WOULD BUY {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%, manip={})",
+                "WOULD BUY {token_str} (score={}, liq={liquidity_eth:.2} ETH, buy_tax={:.1}%, sell_tax={:.1}%)",
                 bytecode_analysis.safety_score,
                 simulation.estimated_buy_tax,
                 simulation.estimated_sell_tax,
-                swap_analysis.manipulation_score,
             );
+
+            // Schedule delayed swap analysis (2 min) — gives time for real trading activity
+            let swap_provider = logs_provider.clone();
+            let swap_db = db.clone();
+            let swap_tg = tg.clone();
+            let swap_pool = pool.pool_address;
+            let swap_token_str = token_str.clone();
+            let swap_block = pool.block_number;
+            let weth_is_token0 = pool.token0 == weth;
+            let swap_dex = pool.dex.as_str().to_string();
+
+            tokio::spawn(async move {
+                // Wait 2 minutes for trading activity to accumulate
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+
+                let swap_result = swaps::analyze_swaps(
+                    &swap_provider,
+                    swap_pool,
+                    weth,
+                    weth_is_token0,
+                    swap_block,
+                )
+                .await;
+
+                match swap_result {
+                    Ok(sa) if sa.total_swaps > 0 => {
+                        info!(
+                            "Delayed swap check {swap_token_str}: {}/{} buy/sell, {} wallets, sell_vol={:.1}%, manipulation={}",
+                            sa.buys, sa.sells, sa.unique_wallets, sa.sell_volume_pct, sa.manipulation_score,
+                        );
+
+                        let _ = swap_db.update_swap_analysis(&swap_token_str, &sa);
+
+                        if sa.manipulation_score >= 60 {
+                            warn!(
+                                "MANIPULATION DETECTED {swap_token_str}: score={} (buys={}, sells={}, wallets={})",
+                                sa.manipulation_score, sa.buys, sa.sells, sa.unique_wallets,
+                            );
+
+                            // Downgrade trade decision
+                            let _ = swap_db.update_trade_decision(&swap_token_str, false, 0);
+
+                            // Alert via Telegram
+                            swap_tg.send(&format!(
+                                "MANIPULATION WARNING\n\
+                                 Token: <code>{swap_token_str}</code>\n\
+                                 DEX: {swap_dex}\n\
+                                 Score: {}/100\n\
+                                 Buys: {} | Sells: {}\n\
+                                 Unique wallets: {}\n\
+                                 Sell volume: {:.1}%\n\
+                                 Repeat buyers: {}\n\
+                                 Previously marked as WOULD BUY — now downgraded",
+                                sa.manipulation_score,
+                                sa.buys, sa.sells,
+                                sa.unique_wallets,
+                                sa.sell_volume_pct,
+                                sa.repeat_buyers,
+                            )).await;
+                        } else {
+                            // Send swap metrics alongside the original alert
+                            swap_tg.send(&format!(
+                                "Swap check for <code>{swap_token_str}</code>\n\
+                                 Buys: {} | Sells: {} | Wallets: {}\n\
+                                 Sell vol: {:.1}% | Manipulation: {}/100",
+                                sa.buys, sa.sells, sa.unique_wallets,
+                                sa.sell_volume_pct, sa.manipulation_score,
+                            )).await;
+                        }
+                    }
+                    Ok(_) => {
+                        debug!("No swaps found for {swap_token_str} after 2 min");
+                    }
+                    Err(e) => {
+                        warn!("Delayed swap analysis failed for {swap_token_str}: {e}");
+                    }
+                }
+            });
 
             tg.alert_would_buy(
                 &token_str,

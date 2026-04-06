@@ -70,16 +70,15 @@ pub async fn analyze_swaps<P: Provider>(
 ) -> Result<SwapAnalysis> {
     let current_block = provider.get_block_number().await?;
 
-    // Don't scan more than 100 blocks back (safety limit for RPC)
-    let scan_from = from_block.max(current_block.saturating_sub(100));
+    // Don't scan more than 200 blocks back (~6.5 min on Base)
+    let scan_from = from_block.max(current_block.saturating_sub(200));
 
-    // Alchemy free tier: max 10 blocks per getLogs
-    // Scan in chunks
+    // Using Ankr provider — no strict block limit, but scan in reasonable chunks
     let mut all_swaps: Vec<SwapEvent> = Vec::new();
     let mut current = scan_from;
 
     while current <= current_block {
-        let chunk_end = (current + 9).min(current_block);
+        let chunk_end = (current + 199).min(current_block);
 
         let filter = Filter::new()
             .address(pool)
