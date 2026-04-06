@@ -139,7 +139,28 @@ async fn main() -> Result<()> {
     // Channel: processor -> price tracker
     let (price_tx, price_rx) = mpsc::channel(500);
 
-    // Run backfill if requested (--backfill or --backfill 24)
+    // Auto-backfill gap: if DB has data, fill from last block to current
+    if let Ok(Some(last_db_block)) = db.last_block() {
+        if block > last_db_block + 10 {
+            let gap = block - last_db_block;
+            info!("Gap detected: DB at block {last_db_block}, chain at {block} ({gap} blocks behind)");
+            let dex_addrs = config.dex_addresses();
+            match listener::backfill_pools(
+                &logs_chain,
+                &dex_addrs,
+                pool_tx.clone(),
+                last_db_block + 1,
+                block,
+            )
+            .await
+            {
+                Ok(count) => info!("Gap backfill: found {count} pools in {gap} blocks"),
+                Err(e) => warn!("Gap backfill failed: {e}"),
+            }
+        }
+    }
+
+    // Run backfill if explicitly requested (--backfill or --backfill 2)
     let backfill_hours = parse_backfill_arg();
     if let Some(hours) = backfill_hours {
         let blocks_per_hour = 1800u64; // Base ~2s blocks
@@ -252,6 +273,44 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => error!("Failed to get stats: {e}"),
             }
+        }
+    });
+
+    // Spawn hourly health heartbeat
+    let hb_tg = tg.clone();
+    let hb_db = db.clone();
+    let hb_watchlist = watchlist.clone();
+    let hb_provider = ProviderBuilder::new()
+        .connect_http(config.rpc_http_url.parse()?);
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let mut last_block: u64 = 0;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await; // Every hour
+            let uptime_hours = start.elapsed().as_secs() / 3600;
+            let current_block = hb_provider.get_block_number().await.unwrap_or(0);
+            let sentinel_pools = hb_watchlist.count();
+            let block_progress = if last_block > 0 {
+                format!("{} blocks since last check", current_block.saturating_sub(last_block))
+            } else {
+                "first check".into()
+            };
+            last_block = current_block;
+
+            let stats_str = match hb_db.get_stats() {
+                Ok(s) => format!("Tokens: {} | Buy: {} | HP: {}", s.total_tokens, s.would_have_bought, s.honeypots_detected),
+                Err(_) => "DB error".into(),
+            };
+
+            let msg = format!(
+                "<b>Heartbeat</b> ({}h uptime)\n\
+                 Block: {} ({})\n\
+                 {}\n\
+                 Sentinel watching: {} pools",
+                uptime_hours, current_block, block_progress,
+                stats_str, sentinel_pools,
+            );
+            hb_tg.send(&msg).await;
         }
     });
 

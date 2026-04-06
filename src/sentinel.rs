@@ -70,9 +70,14 @@ pub struct WatchedPool {
 }
 
 /// Thread-safe registry of pools being watched
+/// Max time to watch a pool before expiring it from the watchlist
+const WATCH_TTL_SECS: i64 = 24 * 3600; // 24 hours
+
 pub struct WatchList {
-    pools: RwLock<HashMap<Address, WatchedPool>>, // keyed by pool_address (= LP token address)
-    routers: RwLock<HashSet<Address>>,             // known router addresses
+    pools: RwLock<HashMap<Address, WatchedPool>>,
+    routers: RwLock<HashSet<Address>>,
+    /// Notifies the sentinel to rebuild its subscription immediately
+    pub changed: tokio::sync::Notify,
 }
 
 impl WatchList {
@@ -80,23 +85,30 @@ impl WatchList {
         Self {
             pools: RwLock::new(HashMap::new()),
             routers: RwLock::new(routers.into_iter().collect()),
+            changed: tokio::sync::Notify::new(),
         }
     }
 
-    /// Add a pool to watch
+    /// Add a pool to watch — immediately signals sentinel to rebuild subscription
     pub fn watch(&self, pool: WatchedPool) {
         info!("Sentinel watching LP: {:?} for token {:?}", pool.pool_address, pool.token_address);
         self.pools.write().insert(pool.pool_address, pool);
+        self.changed.notify_one(); // Wake sentinel to rebuild subscription
     }
 
-    /// Remove a pool from watch (after exit or expiry)
+    /// Remove a pool from watch
     pub fn unwatch(&self, pool_address: &Address) {
         self.pools.write().remove(pool_address);
     }
 
-    /// Get all watched pool addresses (for subscription filter)
+    /// Get all watched pool addresses, removing expired ones (>24h old)
     pub fn pool_addresses(&self) -> Vec<Address> {
-        self.pools.read().keys().cloned().collect()
+        let now = chrono::Utc::now().timestamp();
+        let mut pools = self.pools.write();
+        pools.retain(|_, p| {
+            now - p.discovered_at.timestamp() < WATCH_TTL_SECS
+        });
+        pools.keys().cloned().collect()
     }
 
     /// Check if an address is a known router
@@ -158,10 +170,7 @@ pub async fn run_sentinel<P: Provider + Clone + 'static>(
 
         let mut stream = sub.into_stream();
 
-        // Process events until the stream ends or we need to rebuild the filter
-        let rebuild_interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        tokio::pin!(rebuild_interval);
-
+        // Process events until the stream ends or watchlist changes
         loop {
             tokio::select! {
                 Some(log) = stream.next() => {
@@ -220,13 +229,10 @@ pub async fn run_sentinel<P: Provider + Clone + 'static>(
                         }
                     }
                 }
-                _ = rebuild_interval.tick() => {
-                    // Check if watchlist changed — if so, rebuild subscription
-                    let current_addrs = watchlist.pool_addresses();
-                    if current_addrs.len() != pool_count {
-                        info!("Sentinel: watchlist changed, rebuilding subscription");
-                        break; // Break inner loop to rebuild
-                    }
+                _ = watchlist.changed.notified() => {
+                    // Watchlist changed — rebuild subscription immediately
+                    info!("Sentinel: watchlist changed, rebuilding subscription");
+                    break;
                 }
             }
         }

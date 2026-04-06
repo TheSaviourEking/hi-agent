@@ -382,6 +382,17 @@ impl Database {
         Ok(())
     }
 
+    /// Get the last processed block number (for gap detection on restart)
+    pub fn last_block(&self) -> Result<Option<u64>> {
+        let conn = self.conn.lock();
+        let result: Option<i64> = conn.query_row(
+            "SELECT MAX(block_number) FROM tokens",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(result.map(|b| b as u64))
+    }
+
     /// Get summary statistics
     pub fn get_stats(&self) -> Result<Stats> {
         let conn = self.conn.lock();
