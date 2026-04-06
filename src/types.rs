@@ -80,4 +80,13 @@ impl PriceCheckType {
             PriceCheckType::TwentyFourHour => "price_at_24h",
         }
     }
+
+    pub fn liquidity_column_name(&self) -> &'static str {
+        match self {
+            PriceCheckType::FiveMin => "liquidity_at_5m",
+            PriceCheckType::ThirtyMin => "liquidity_at_30m",
+            PriceCheckType::OneHour => "liquidity_at_1h",
+            PriceCheckType::TwentyFourHour => "liquidity_at_24h",
+        }
+    }
 }

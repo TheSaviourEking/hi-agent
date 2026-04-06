@@ -22,6 +22,7 @@ fn main() -> Result<()> {
         "scores" => cmd_score_analysis(&conn)?,
         "timing" => cmd_timing_analysis(&conn)?,
         "liquidity" => cmd_liquidity_analysis(&conn)?,
+        "rugpull" => cmd_rugpull_analysis(&conn)?,
         "selectors" => cmd_selector_analysis(&conn)?,
         "tokens" => cmd_list_tokens(&conn, &args)?,
         "export" => cmd_export_csv(&conn)?,
@@ -48,6 +49,7 @@ COMMANDS:
     scores       Safety score vs P&L analysis
     timing       Optimal exit timing (5m vs 30m vs 1h vs 24h)
     liquidity    Liquidity threshold analysis
+    rugpull      Liquidity drain tracking at each checkpoint
     selectors    Which dangerous selectors correlate with rugs
     tokens       List observed tokens (use --buy-only for filtered)
     export       Export all data as CSV
@@ -331,6 +333,88 @@ fn cmd_liquidity_analysis(conn: &Connection) -> Result<()> {
                 "N/A".into()
             }
         );
+    }
+
+    Ok(())
+}
+
+fn cmd_rugpull_analysis(conn: &Connection) -> Result<()> {
+    println!("=== LIQUIDITY DRAIN / RUG PULL ANALYSIS ===");
+    println!("(Tracks liquidity at each checkpoint for would-buy tokens)\n");
+
+    println!("{:<12} {:>8} {:>12} {:>12} {:>10}", "Checkpoint", "Count", "Avg Liq ETH", "Avg Drop%", "Rugged%");
+    println!("{}", "-".repeat(58));
+
+    let checkpoints = [
+        ("Initial", "initial_liquidity_eth", "initial_liquidity_eth"),
+        ("5m", "liquidity_at_5m", "initial_liquidity_eth"),
+        ("30m", "liquidity_at_30m", "initial_liquidity_eth"),
+        ("1h", "liquidity_at_1h", "initial_liquidity_eth"),
+        ("24h", "liquidity_at_24h", "initial_liquidity_eth"),
+    ];
+
+    for (label, col, initial_col) in checkpoints {
+        let sql = format!(
+            "SELECT
+                COUNT(*),
+                AVG({col}),
+                AVG(CASE WHEN {initial_col} > 0 THEN ({col} - {initial_col}) / {initial_col} * 100 ELSE NULL END),
+                SUM(CASE WHEN {initial_col} > 0 AND {col} < {initial_col} * 0.1 THEN 1 ELSE 0 END)
+             FROM tokens
+             WHERE would_have_bought = 1
+               AND {col} IS NOT NULL"
+        );
+
+        let (count, avg_liq, avg_drop, rugged): (i64, Option<f64>, Option<f64>, Option<i64>) =
+            conn.query_row(&sql, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+
+        let rugged = rugged.unwrap_or(0);
+
+        println!(
+            "{:<12} {:>8} {:>12} {:>12} {:>10}",
+            label,
+            count,
+            avg_liq.map(|l| format!("{l:.4}")).unwrap_or_else(|| "N/A".into()),
+            avg_drop.map(|d| format!("{d:+.1}%")).unwrap_or_else(|| "N/A".into()),
+            if count > 0 { format!("{:.0}%", pct(rugged, count)) } else { "N/A".into() }
+        );
+    }
+
+    // Show individual rug pulls
+    let rugged_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tokens WHERE liquidity_removed = 1",
+        [],
+        |r| r.get(0),
+    )?;
+
+    println!("\nTokens with >90% liquidity removed: {rugged_count}");
+
+    if rugged_count > 0 {
+        let mut stmt = conn.prepare(
+            "SELECT token_address,
+                    printf('%.4f', initial_liquidity_eth) as initial_liq,
+                    liquidity_removed_at
+             FROM tokens
+             WHERE liquidity_removed = 1
+             ORDER BY liquidity_removed_at DESC
+             LIMIT 10"
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+
+        println!("\n{:<44} {:>10} {:>20}", "Token", "Init Liq", "Rugged At");
+        for row in rows {
+            let (addr, liq, time) = row?;
+            println!("{:<44} {:>10} {:>20}", addr, liq, time.unwrap_or_else(|| "?".into()));
+        }
     }
 
     Ok(())

@@ -75,6 +75,12 @@ impl Database {
                 peak_price REAL,
                 peak_time TEXT,
 
+                -- liquidity tracking at checkpoints
+                liquidity_at_5m REAL,
+                liquidity_at_30m REAL,
+                liquidity_at_1h REAL,
+                liquidity_at_24h REAL,
+
                 -- rug detection
                 liquidity_removed INTEGER DEFAULT 0,
                 liquidity_removed_at TEXT,
@@ -179,6 +185,40 @@ impl Database {
             "UPDATE tokens SET initial_liquidity_eth = ?1 WHERE token_address = ?2",
             params![liquidity_eth, token_address],
         )?;
+        Ok(())
+    }
+
+    /// Update liquidity at a checkpoint
+    pub fn update_liquidity_at(
+        &self,
+        token_address: &str,
+        check_type: PriceCheckType,
+        liquidity_eth: f64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let column = check_type.liquidity_column_name();
+        let sql = format!(
+            "UPDATE tokens SET {column} = ?1 WHERE token_address = ?2"
+        );
+        conn.execute(&sql, params![liquidity_eth, token_address])?;
+
+        // Detect liquidity removal (>90% drop from initial)
+        let initial: Option<f64> = conn.query_row(
+            "SELECT initial_liquidity_eth FROM tokens WHERE token_address = ?1",
+            params![token_address],
+            |row| row.get(0),
+        )?;
+
+        if let Some(initial) = initial {
+            if initial > 0.0 && liquidity_eth < initial * 0.1 {
+                let time_str = chrono::Utc::now().to_rfc3339();
+                conn.execute(
+                    "UPDATE tokens SET liquidity_removed = 1, liquidity_removed_at = ?1 WHERE token_address = ?2 AND liquidity_removed = 0",
+                    params![time_str, token_address],
+                )?;
+            }
+        }
+
         Ok(())
     }
 

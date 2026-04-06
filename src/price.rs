@@ -89,6 +89,7 @@ async fn execute_price_check<P: Provider>(
     let token_str = format!("{:?}", check.token_address);
     let check_name = check.check_type.column_name();
 
+    // Check price
     match simulator::get_token_price_eth(
         provider,
         check.pool_address,
@@ -97,10 +98,6 @@ async fn execute_price_check<P: Provider>(
     .await
     {
         Ok(price) => {
-            info!(
-                "Price check {check_name} for {token_str}: {price:.10} ETH"
-            );
-
             if let Err(e) =
                 db.update_price(&token_str, check.check_type, price)
             {
@@ -123,6 +120,36 @@ async fn execute_price_check<P: Provider>(
         Err(e) => {
             warn!(
                 "Failed to get price for {token_str} ({check_name}): {e}"
+            );
+        }
+    }
+
+    // Check liquidity at the same checkpoint
+    match simulator::get_pool_liquidity_eth(
+        provider,
+        check.pool_address,
+        check.weth,
+    )
+    .await
+    {
+        Ok(liq) => {
+            info!(
+                "Check {check_name} for {token_str}: liq={liq:.4} ETH"
+            );
+
+            if let Err(e) =
+                db.update_liquidity_at(&token_str, check.check_type, liq)
+            {
+                error!("Failed to update liquidity for {token_str}: {e}");
+            }
+
+            if liq < 0.01 {
+                warn!("Liquidity near zero for {token_str} at {check_name} — likely rug");
+            }
+        }
+        Err(e) => {
+            warn!(
+                "Failed to get liquidity for {token_str} ({check_name}): {e}"
             );
         }
     }
