@@ -565,17 +565,25 @@ pub async fn get_v3_token_price_eth<P: Provider>(
 
 // ========== Aerodrome functions ==========
 
-/// Check if pool LP tokens are locked (sent to a known lock/burn address).
-/// Returns (is_locked, deployer_lp_pct) — deployer_lp_pct is how much of total LP the deployer holds.
+/// Check if pool LP tokens are locked.
+/// Returns (is_locked, unlocked_pct) where unlocked_pct is the % of LP NOT in burn/lock addresses.
+/// A token is considered locked if >90% of LP is in known burn/lock addresses.
 pub async fn check_lp_lock<P: Provider>(
     provider: &P,
     pool: Address,
-    deployer: Option<Address>,
+    _deployer: Option<Address>,
 ) -> Result<(bool, f64)> {
-    // Known burn/lock addresses
-    let burn_addresses: Vec<Address> = vec![
+    // Known burn addresses + common LP lock contracts on Base
+    let lock_addresses: Vec<Address> = vec![
+        // Burn addresses
         "0x0000000000000000000000000000000000000000".parse().unwrap(),
         "0x000000000000000000000000000000000000dEaD".parse().unwrap(),
+        // Unicrypt LP locker
+        "0x663A5C229c09b049E36dCc11a9B0d4a8Eb9db214".parse().unwrap(),
+        // Team Finance locker
+        "0xE2fE530C047f2d85298b07D9333C05D8e0C9db6D".parse().unwrap(),
+        // Uncx locker (v3)
+        "0x231278eDd38B00B07fBd52120CEf685B9BaEBCC1".parse().unwrap(),
     ];
 
     // Get total LP supply
@@ -591,9 +599,9 @@ pub async fn check_lp_lock<P: Provider>(
         return Ok((false, 100.0));
     }
 
-    // Check how much LP is in burn/lock addresses
+    // Sum up LP in all known lock/burn addresses
     let mut locked_amount = U256::ZERO;
-    for addr in &burn_addresses {
+    for addr in &lock_addresses {
         let bal_call = IERC20::balanceOfCall { account: *addr };
         let tx = TransactionRequest::default()
             .to(pool)
@@ -605,30 +613,26 @@ pub async fn check_lp_lock<P: Provider>(
         }
     }
 
-    let locked_pct = u256_to_f64(locked_amount) / u256_to_f64(total_supply) * 100.0;
-    let is_locked = locked_pct > 90.0; // >90% of LP sent to burn = effectively locked
-
-    // If we know the deployer, check their LP balance
-    let deployer_pct = if let Some(deployer) = deployer {
-        let bal_call = IERC20::balanceOfCall { account: deployer };
-        let tx = TransactionRequest::default()
-            .to(pool)
-            .input(bal_call.abi_encode().into());
-        match provider.call(tx).await {
-            Ok(result) => {
-                if let Ok(bal) = IERC20::balanceOfCall::abi_decode_returns(&result) {
-                    u256_to_f64(bal) / u256_to_f64(total_supply) * 100.0
-                } else {
-                    0.0
-                }
-            }
-            Err(_) => 0.0,
+    // Also check balance of the pool itself (Uniswap V2 minimum liquidity = 1000 wei locked at address(pool))
+    let pool_bal_call = IERC20::balanceOfCall { account: pool };
+    let tx = TransactionRequest::default()
+        .to(pool)
+        .input(pool_bal_call.abi_encode().into());
+    if let Ok(result) = provider.call(tx).await {
+        if let Ok(bal) = IERC20::balanceOfCall::abi_decode_returns(&result) {
+            locked_amount += bal;
         }
-    } else {
-        0.0
-    };
+    }
 
-    Ok((is_locked, deployer_pct))
+    let total_f64 = u256_to_f64(total_supply);
+    let locked_f64 = u256_to_f64(locked_amount);
+    let locked_pct = locked_f64 / total_f64 * 100.0;
+    let unlocked_pct = 100.0 - locked_pct;
+
+    // >90% locked = safe, deployer can't rug
+    let is_locked = locked_pct > 90.0;
+
+    Ok((is_locked, unlocked_pct))
 }
 
 /// Aerodrome pools use V2-style reserves — reuse the same liquidity check.

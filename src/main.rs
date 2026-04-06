@@ -399,7 +399,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
         .unwrap_or((false, 100.0));
 
         info!(
-            "LP lock: locked={lp_locked}, deployer_holds={deployer_lp_pct:.0}%"
+            "LP lock: locked={lp_locked}, unlocked={deployer_lp_pct:.0}%"
         );
         let _ = db.update_lp_lock(&token_str, lp_locked, deployer_lp_pct);
 
@@ -419,7 +419,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
         } else if !lp_locked {
             warn!(
-                "REJECTED {token_str}: LP not locked (deployer holds {deployer_lp_pct:.0}% of LP)"
+                "REJECTED {token_str}: LP not locked ({deployer_lp_pct:.0}% unlocked — can be rugged)"
             );
             let _ = db.update_trade_decision(&token_str, false, bytecode_analysis.safety_score);
         } else {
@@ -437,7 +437,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + 'static>(
                  Token: <code>{token_str}</code>\n\
                  Score: {}/100 | Liq: {liquidity_eth:.2} ETH\n\
                  Buy tax: {:.1}% | Sell tax: {:.1}%\n\
-                 LP: {lp_status} (deployer holds {deployer_lp_pct:.0}%)\n\
+                 LP: {lp_status} ({deployer_lp_pct:.0}% unlocked)\n\
                  Swap analysis in 2 min...",
                 pool.dex,
                 bytecode_analysis.safety_score,
