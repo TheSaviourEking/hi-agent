@@ -1,6 +1,7 @@
 mod bytecode;
 mod config;
 mod db;
+mod deployer;
 mod listener;
 mod price;
 mod rpc;
@@ -70,6 +71,9 @@ async fn main() -> Result<()> {
             tg_listener.run_command_listener().await;
         });
     }
+
+    // Create deployer watcher
+    let deployer_watch = Arc::new(deployer::DeployerWatch::new());
 
     // Create LP sentinel watchlist
     let dex_addrs = config.dex_addresses();
@@ -240,6 +244,18 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Spawn deployer monitor (checks deployer wallets every 15s)
+    {
+        let dm_provider = ProviderBuilder::new()
+            .connect_http(config.rpc_http_url.parse()?);
+        let dm_watch = deployer_watch.clone();
+        let dm_db = db.clone();
+        let dm_tg = tg.clone();
+        tokio::spawn(async move {
+            deployer::run_deployer_monitor(dm_provider, dm_watch, dm_db, dm_tg).await;
+        });
+    }
+
     // Spawn price tracker
     let price_provider = http_provider.clone();
     let price_db = db.clone();
@@ -327,6 +343,7 @@ async fn main() -> Result<()> {
             price_tx,
             tg,
             watchlist,
+            deployer_watch,
         ) => {
             warn!("Processing loop ended unexpectedly");
         }
@@ -355,6 +372,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
     )>,
     tg: Arc<telegram::Telegram>,
     watchlist: Arc<sentinel::WatchList>,
+    deployer_watch: Arc<deployer::DeployerWatch>,
 ) {
     let dex_addresses = Arc::new(config.dex_addresses());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
@@ -380,6 +398,7 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
         let dex_addresses = dex_addresses.clone();
         let price_tx = price_tx.clone();
         let watchlist = watchlist.clone();
+        let deployer_watch = deployer_watch.clone();
 
         tokio::spawn(async move {
         let _permit = permit; // held until task completes
@@ -572,6 +591,24 @@ async fn process_pools<P: alloy::providers::Provider + Clone + Send + Sync + 'st
                 discovered_block: pool.block_number,
                 discovered_at: pool.discovered_at,
             });
+
+            // Track deployer wallet for pre-rug signals
+            // Get the pool creator's address from the creation transaction
+            if let Some(tx_hash) = pool.deployer.or_else(|| {
+                // If we don't have the deployer yet, skip — will be available
+                // when we add tx hash tracking to the event decoder
+                None
+            }) {
+                if let Ok(balance) = provider.get_balance(tx_hash).await {
+                    let eth_balance = balance.to::<u128>() as f64 / 1e18;
+                    deployer_watch.track(deployer::TrackedDeployer {
+                        deployer_address: tx_hash,
+                        token_address: token,
+                        pool_address: pool.pool_address,
+                        initial_eth_balance: eth_balance,
+                    });
+                }
+            }
 
             // Notify that we found a candidate (swap verdict follows in 2 min)
             let lp_status = if lp_locked { "LOCKED" } else { "UNLOCKED" };

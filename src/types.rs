@@ -34,6 +34,7 @@ pub struct NewPool {
     pub token0: Address,
     pub token1: Address,
     pub fee_tier: Option<u32>, // V3 fee in hundredths of bip (e.g. 3000 = 0.3%)
+    pub deployer: Option<Address>, // tx sender who created the pool
     pub block_number: u64,
     pub discovered_at: DateTime<Utc>,
 }

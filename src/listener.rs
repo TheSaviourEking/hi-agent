@@ -226,6 +226,7 @@ fn decode_v2_pair_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
         token0: inner.token0,
         token1: inner.token1,
         fee_tier: None,
+        deployer: log.transaction_hash.and_then(|_| None), // Resolved later via tx receipt
         block_number: log.block_number.unwrap_or(0),
         discovered_at: Utc::now(),
     })
@@ -244,6 +245,7 @@ fn decode_v3_pool_created(log: &alloy::rpc::types::Log) -> Result<NewPool> {
         token0: inner.token0,
         token1: inner.token1,
         fee_tier: Some(inner.fee.to::<u32>()),
+        deployer: None,
         block_number: log.block_number.unwrap_or(0),
         discovered_at: Utc::now(),
     })
@@ -262,6 +264,7 @@ fn decode_aerodrome_pool_created(log: &alloy::rpc::types::Log) -> Result<NewPool
         token0: inner.token0,
         token1: inner.token1,
         fee_tier: None,
+        deployer: None,
         block_number: log.block_number.unwrap_or(0),
         discovered_at: Utc::now(),
     })
