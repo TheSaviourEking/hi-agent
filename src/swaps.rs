@@ -336,13 +336,15 @@ async fn check_funding_sources(
 
     let mut funding_sources: HashMap<Address, Vec<Address>> = HashMap::new();
 
-    for wallet in buyer_wallets.iter().take(10) { // Cap at 10 to limit RPC calls
+    for wallet in buyer_wallets.iter().take(6) { // Cap at 6 to limit RPC calls
         let transfer_sig = crate::sentinel::IERC20Events::Transfer::SIGNATURE_HASH;
+        // Scan last ~3 min (100 blocks) — funding right before launch is most suspicious
+        let scan_from = from_block.saturating_sub(100);
         let filter = Filter::new()
             .address(weth)
             .event_signature(transfer_sig)
             .topic2(alloy::primitives::B256::left_padding_from(wallet.as_slice()))
-            .from_block(from_block.saturating_sub(1000))
+            .from_block(scan_from)
             .to_block(from_block);
 
         if let Ok(logs) = rpc.get_logs(&filter).await {
@@ -401,12 +403,14 @@ async fn check_shared_history(
     // For each wallet, get their recent swap activity (Transfer events FROM the wallet)
     let mut wallet_tokens: HashMap<Address, HashSet<Address>> = HashMap::new();
 
-    for wallet in buyer_wallets.iter().take(8) { // Cap to limit RPC
+    for wallet in buyer_wallets.iter().take(6) { // Cap to limit RPC
         let transfer_sig = crate::sentinel::IERC20Events::Transfer::SIGNATURE_HASH;
+        // Scan last ~3 min — wallets that recently traded the same tokens
+        let scan_from = from_block.saturating_sub(100);
         let filter = Filter::new()
             .event_signature(transfer_sig)
             .topic1(alloy::primitives::B256::left_padding_from(wallet.as_slice()))
-            .from_block(from_block.saturating_sub(5000))
+            .from_block(scan_from)
             .to_block(from_block);
 
         if let Ok(logs) = rpc.get_logs(&filter).await {
