@@ -122,10 +122,15 @@ async fn execute_price_check<P: Provider>(
                 }
             }
         }
-        Err(e) => {
-            warn!(
-                "Failed to get price for {token_str} ({check_name}): {e}"
-            );
+        Err(_) => {
+            // Price query failed — pool likely rugged (reserves gone).
+            // Record price as 0 so P&L calculation shows the loss.
+            debug!("Price unavailable for {token_str} ({check_name}) — recording as 0 (rugged)");
+            let _ = db.update_price(&token_str, check.check_type, 0.0);
+
+            if matches!(check.check_type, PriceCheckType::OneHour) {
+                let _ = db.update_hypothetical_pnl(&token_str);
+            }
         }
     }
 
